@@ -25,10 +25,13 @@ mod text_clip;
 mod tiling;
 mod transform;
 
+use crate::info;
 use crate::orientation::Rotations;
+use crate::page_total;
 use crate::tagging::{Tags, Target};
 pub(crate) use canvas::RootSpace;
 use clip::{ClipMap, ClipStack};
+use fulgur_core::info::{LinkInfo, RenderInfo};
 use fulgur_core::units::PX_TO_PT;
 use fulgur_core::{Error, Result};
 use krilla::annotation::Annotation;
@@ -53,16 +56,42 @@ use shape::{Edges, RoundedRect, Slice};
 use std::collections::HashMap;
 use surface::Surface;
 
-/// Draw every page of `document` and return the PDF bytes, with the pages
-/// to rotate for display.
+/// What to write besides the pages of a document.
+#[derive(Default)]
+pub(crate) struct PaintOptions {
+    pub(crate) settings: krilla::SerializeSettings,
+    pub(crate) outline: Option<krilla::outline::Outline>,
+    /// The number of pages to fill in where the document shows it.
+    pub(crate) page_total: Option<page_total::Fill>,
+    /// The information to complete with what drawing finds out.
+    pub(crate) info: Option<RenderInfo>,
+    /// Attach the information to the PDF.
+    pub(crate) embed_info: bool,
+}
+
+/// A drawn document.
+pub(crate) struct Painted {
+    pub(crate) pdf: Vec<u8>,
+    /// The pages to rotate for display.
+    pub(crate) rotations: Rotations,
+    pub(crate) info: Option<RenderInfo>,
+}
+
+/// Draw every page of `document`.
 pub(crate) fn paint_document(
     document: &DocumentLayout,
     resources: &raikiri_html::RenderResources<'_>,
     config: &fulgur_core::Config,
-    outline: Option<krilla::outline::Outline>,
     document_url: &url::Url,
-    settings: krilla::SerializeSettings,
-) -> Result<(Vec<u8>, Rotations)> {
+    options: PaintOptions,
+) -> Result<Painted> {
+    let PaintOptions {
+        settings,
+        outline,
+        page_total,
+        mut info,
+        embed_info,
+    } = options;
     let first_page = document.page(0);
     let lang = document_lang(config, first_page.as_ref());
     if config.pdf_ua && lang.is_none() {
@@ -75,6 +104,11 @@ pub(crate) fn paint_document(
     // with: the document's `<base href>`, else its own URL.
     let base = document.base_url().unwrap_or(document_url);
     let mut painter = Painter::new(resources, settings, base.clone(), tags);
+    painter.fonts.page_total = page_total;
+    if info.is_some() {
+        painter.links = Some(Vec::new());
+        painter.fonts.missing = Some(Default::default());
+    }
     painter.set_metadata(crate::metadata::build(
         config,
         first_page.as_ref().and_then(html_title),
@@ -101,7 +135,25 @@ pub(crate) fn paint_document(
         painter.page(&page, &margin_boxes(&page), &targets)?;
     }
     let rotations = painter.take_rotations();
-    Ok((painter.finish(lang)?, rotations))
+    if let Some(info) = &mut info {
+        info.links = painter.links.take().unwrap_or_default();
+        let missing = painter.fonts.missing.take().unwrap_or_default();
+        info.warnings
+            .extend(crate::info::missing_characters(missing));
+        info.warnings
+            .extend(crate::info::missing_targets(&info.links));
+        if embed_info {
+            let attachment = crate::info::attachment(info)?;
+            painter.pdf.embed_file(attachment).ok_or_else(|| {
+                Error::PdfGeneration("attaching the render information failed".into())
+            })?;
+        }
+    }
+    Ok(Painted {
+        pdf: painter.finish(lang)?,
+        rotations,
+        info,
+    })
 }
 
 /// The margin boxes of `page`.
@@ -198,6 +250,8 @@ pub(crate) struct Painter<'a> {
     raster: raster::RasterCache<'a>,
     tags: Tags,
     rotations: Rotations,
+    /// The links drawn so far, when they are asked for.
+    links: Option<Vec<LinkInfo>>,
 }
 
 impl<'a> Painter<'a> {
@@ -227,6 +281,7 @@ impl<'a> Painter<'a> {
             raster,
             tags,
             rotations: Rotations::default(),
+            links: None,
         }
     }
 
@@ -254,7 +309,10 @@ impl<'a> Painter<'a> {
         margin_boxes: &[MarginBox],
         targets: &LinkTargets<'_>,
     ) -> Result<Vec<PageLink>> {
-        self.page_with_runs(page, margin_boxes, targets, &page.text_runs())
+        let mut runs = page.text_runs();
+        let filled = self.fonts.fill_page_total(&runs, Some);
+        page_total::apply(&mut runs, &filled);
+        self.page_with_runs(page, margin_boxes, targets, &runs)
     }
 
     // The caller has excluded all box painting, links, decorations and transforms.
@@ -306,8 +364,19 @@ impl<'a> Painter<'a> {
             raster,
             tags,
             rotations,
+            links,
         } = self;
         rotations.add(page);
+        fonts.page = page.index() + 1;
+        let mut record = |link: &PageLink| {
+            if let Some(links) = links {
+                let target = match (&link.href, targets.anchors) {
+                    (navigation::Href::Internal(name), Some(anchors)) => anchors.point(name),
+                    _ => None,
+                };
+                links.push(info::link(link, page.index(), target.map(|(page, _)| page)));
+            }
+        };
         let mut pdf_page = start_page(pdf, page.geometry().page_box)?;
 
         tags.begin_page(page);
@@ -370,6 +439,7 @@ impl<'a> Painter<'a> {
         })?;
         let mut pending = Vec::new();
         for link in navigation::links(page, navigation::Placement::PAGE, space, targets) {
+            record(&link);
             match link.annotation(targets.anchors) {
                 Some(annotation) => tags.annotate(&mut pdf_page, page, link.owner, annotation),
                 None if link.is_pending(targets.anchors) => pending.push(link),
@@ -385,6 +455,7 @@ impl<'a> Painter<'a> {
             };
             let running_page = running.layout.page();
             for link in navigation::links(&running_page, placement, RootSpace::Plain, targets) {
+                record(&link);
                 match link.annotation(targets.anchors) {
                     Some(annotation) => {
                         tags.annotate_artifact(&mut pdf_page, &running_page, link.owner, annotation)
@@ -1453,7 +1524,9 @@ pub(crate) fn fill(color: CssColor) -> Fill {
 /// parses the font, so each face is created once per document and every run
 /// that uses it shares the same PDF font object.
 ///
-/// It also holds the raster budget of the document's blurred text shadows.
+/// It also holds what else drawing text needs across pages: the raster budget
+/// of the document's blurred text shadows, the page total to fill in, and the
+/// characters without a glyph.
 #[derive(Default)]
 struct FontCache {
     bundled_only: bool,
@@ -1461,12 +1534,45 @@ struct FontCache {
     instances: PdfFonts,
     fonts: HashMap<FontKey, Option<krilla::text::Font>>,
     shadows: shadow::Budget,
+    page_total: Option<page_total::Fill>,
+    /// The number of the page being drawn.
+    page: u32,
+    /// The characters without a glyph so far, when they are asked for.
+    missing: Option<info::MissingCharacters>,
 }
 
 /// A face plus its variation coordinates (axis tag, value bits).
 type FontKey = (FontId, Vec<([u8; 4], u32)>);
 
 impl FontCache {
+    /// Record the characters of `text` whose glyph is `.notdef`.
+    fn record_missing(&mut self, text: &str, glyphs: &[krilla::text::KrillaGlyph]) {
+        let Some(missing) = &mut self.missing else {
+            return;
+        };
+        for glyph in glyphs.iter().filter(|glyph| glyph.glyph_id.to_u32() == 0) {
+            let characters = text.get(glyph.text_range.clone()).unwrap_or_default();
+            for character in characters.chars() {
+                if !character.is_whitespace() && !character.is_control() {
+                    missing.entry(character).or_default().insert(self.page);
+                }
+            }
+        }
+    }
+
+    /// The runs that show the page total, with the total filled in. `source`
+    /// maps a node of `runs` to the document's.
+    fn fill_page_total(
+        &self,
+        runs: &[PositionedGlyphRun<'_>],
+        source: impl Fn(NodeId) -> Option<NodeId>,
+    ) -> Vec<page_total::Filled> {
+        self.page_total
+            .as_ref()
+            .and_then(|total| total.fill(runs, source))
+            .unwrap_or_default()
+    }
+
     fn font(&mut self, run: &PositionedGlyphRun<'_>) -> Option<krilla::text::Font> {
         let variations: Vec<([u8; 4], u32)> = run
             .variations
@@ -1697,6 +1803,7 @@ fn draw_glyphs_at(
     text: &str,
     glyphs: &[krilla::text::KrillaGlyph],
 ) {
+    fonts.record_missing(text, glyphs);
     // A fontless layout can still produce a run of missing glyphs.
     // Report it after closing the PDF surfaces, including streamed pages.
     let Some(font) = fonts.font(run) else {

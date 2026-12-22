@@ -124,6 +124,41 @@ Use `render_template_with` for registered templates and `render_batch_with`
 for multiple HTML documents. Batch results follow input order. The existing
 `Engine::render` and `Engine::layout` methods continue to use Blitz.
 
+To know what was rendered, use `render_html_with_info` or
+`render_template_with_info` (Raikiri only). They return the PDF and a
+`RenderInfo`:
+
+- the number of pages, with the size and margins of each page;
+- the page and position of every element with an `id`, except in running
+  headers and footers;
+- headings with their page, and links with their position and target page;
+- warnings, such as characters no font has, images that did not load and links
+  to a place that does not exist.
+
+```rust
+use fulgur::{Backend, Engine, EngineExt, info::InfoOptions};
+
+let output = engine.render_html_with_info(Backend::Raikiri, html, InfoOptions::new())?;
+println!("{} pages", output.info.page_count);
+std::fs::write("invoice.json", output.info.to_json()?)?;
+```
+
+The CLI writes the same JSON with `--info invoice.json`. Positions are in PDF
+points from the top-left corner of the page.
+
+`InfoOptions::new().embed(true)` or `--embed-info` also attaches the JSON to the
+PDF, for a later step that only gets the file. Anyone who has the PDF can read
+it, and warnings can hold file paths, so take it out before you send the PDF on:
+
+```bash
+fulgur info invoice.pdf                       # print the JSON
+fulgur info invoice.pdf --remove invoice.pdf  # rewrite the PDF without it
+```
+
+In Rust these are `fulgur::info::read_embedded` and `remove_embedded`. Removing
+writes the whole file anew, so it is refused for encrypted and signed PDFs:
+remove the information before you sign.
+
 With `system_fonts(false)`, both backends can render graphics without bundled
 fonts. Blitz may omit unavailable text. Raikiri returns `Error::Asset` for HTML
 text with no usable face during PDF rendering, including individual batch
@@ -210,6 +245,8 @@ fulgur render --pdf-ua --language en -o report.pdf report.html
 | `--stdin` | Read HTML from stdin | false |
 | `--engine <ENGINE>` | Layout engine (`blitz` or experimental `raikiri`) | blitz |
 | `--stream` | Incrementally lay out HTML or MiniJinja output (Raikiri only) | false |
+| `--info <FILE>` | Write pages, positions, headings, links and warnings to a JSON file (Raikiri only) | — |
+| `--embed-info` | Attach that JSON to the PDF (Raikiri only) | false |
 
 ## Library Usage
 

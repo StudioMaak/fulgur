@@ -177,12 +177,17 @@ fn already_aborted_layout_returns_aborted() {
     // An aborted layout has nothing to draw.
     assert!(matches!(
         draw(
-            status,
-            &RenderResources::new(),
+            LaidOut {
+                status,
+                resources: &RenderResources::new(),
+                collector: Default::default(),
+                document_url: &url::Url::from_file_path(path.canonicalize().unwrap()).unwrap(),
+                page_total: None,
+                unsettled: false,
+            },
             &Config::default(),
-            bookmarks::BookmarkCollector::default(),
-            &url::Url::from_file_path(path.canonicalize().unwrap()).unwrap(),
             Default::default(),
+            None,
         ),
         Err(Error::Layout(_))
     ));
@@ -1889,6 +1894,8 @@ mod metadata_tests;
 mod navigation_tests;
 
 mod html_input_tests;
+mod info_tests;
+mod page_total_tests;
 
 mod bookmark_tests;
 
@@ -2105,8 +2112,9 @@ fn bundled_css_beats_the_default_in_a_layer_or_at_zero_specificity() {
             &Config::default(),
             &Renderer::new(options).unwrap(),
             LayoutConfig::default(),
-            |status, _, _, _| {
-                let LayoutStatus::Completed(result) = status else {
+            false,
+            |laid_out| {
+                let LayoutStatus::Completed(result) = laid_out.status else {
                     panic!("expected a completed layout");
                 };
                 Ok(families(&result.page(0).unwrap(), "plain"))

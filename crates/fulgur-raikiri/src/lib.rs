@@ -5,7 +5,10 @@
 //! as a fallback.
 
 use fulgur_core::units::F32Units;
-use fulgur_core::{AssetBundle, Config, Error, Margin, PageGeometry, PageLayout, PageSize, Result};
+use fulgur_core::{
+    AssetBundle, Config, Error, InfoOptions, Margin, PageGeometry, PageLayout, PageSize,
+    RenderInfo, RenderOutput, Result,
+};
 pub use raikiri_html::SvgRendering;
 use raikiri_html::{
     DocumentLayout, LayoutConfig, LayoutOptions, LayoutStatus, MediaContext, MediaType,
@@ -13,6 +16,7 @@ use raikiri_html::{
 };
 use raikiri_traits::PageBox;
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 use std::path::Path;
 
 /// Rendering resources for the Raikiri development backend.
@@ -139,6 +143,27 @@ impl<'a> Renderer<'a> {
         render_source(Source::Html { html, base_dir }, config, self)
     }
 
+    /// Render an in-memory document and return what is known about the PDF
+    /// with it: pages, element positions, headings, links and warnings.
+    ///
+    /// # Errors
+    /// Returns the errors of [`render_html_with_options`]. Attaching the
+    /// information fails when the serialization settings ask for a PDF/A
+    /// version that does not allow it.
+    pub fn render_html_with_info(
+        &self,
+        html: &str,
+        base_dir: Option<&Path>,
+        config: &Config,
+        info: InfoOptions,
+    ) -> Result<RenderOutput> {
+        validate_render(config)?;
+        let source = Source::Html { html, base_dir };
+        let (pdf, info) = render_drawn(source, config, self, Some(info))?;
+        let info = info.ok_or_else(|| Error::Other("no render information was made".into()))?;
+        Ok(RenderOutput::new(pdf, info))
+    }
+
     /// Stream a file with the prepared fonts.
     ///
     /// # Errors
@@ -256,7 +281,8 @@ pub fn page_layout_html_with_options(
         config,
         &Renderer::new(*options)?,
         LayoutConfig::default(),
-        |status, _resources, _collector, _document_url| Ok(page_layout(&completed(status)?)),
+        config.effective_bookmarks(),
+        |laid_out| Ok(page_layout(&completed(laid_out.status)?)),
     )
 }
 
@@ -299,15 +325,23 @@ fn completed(status: LayoutStatus) -> Result<DocumentLayout> {
 }
 
 fn render_source(source: Source<'_>, config: &Config, renderer: &Renderer<'_>) -> Result<Vec<u8>> {
+    Ok(render_drawn(source, config, renderer, None)?.0)
+}
+
+fn render_drawn(
+    source: Source<'_>,
+    config: &Config,
+    renderer: &Renderer<'_>,
+    info: Option<InfoOptions>,
+) -> Result<(Vec<u8>, Option<RenderInfo>)> {
     let settings = renderer.pdf_settings(config)?;
     with_layout(
         source,
         config,
         renderer,
         LayoutConfig::default(),
-        |status, resources, collector, document_url| {
-            draw(status, resources, config, collector, document_url, settings)
-        },
+        config.effective_bookmarks() || info.is_some(),
+        |laid_out| draw(laid_out, config, settings, info),
     )
 }
 
@@ -352,36 +386,55 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Draw a layout result as PDF bytes.
+/// Draw a layout result as PDF bytes, with its information when `info` asks
+/// for it.
 fn draw(
-    status: LayoutStatus,
-    resources: &RenderResources<'_>,
+    laid_out: LaidOut<'_, '_>,
     config: &Config,
-    collector: bookmarks::BookmarkCollector,
-    document_url: &url::Url,
     settings: krilla::SerializeSettings,
-) -> Result<Vec<u8>> {
-    let document = completed(status)?;
+    info: Option<InfoOptions>,
+) -> Result<(Vec<u8>, Option<RenderInfo>)> {
+    let document = completed(laid_out.status)?;
     let want_bookmarks = config.effective_bookmarks();
-    let bookmarks = if want_bookmarks {
-        bookmarks::outline(&document, collector)
-    } else {
-        bookmarks::BookmarkOutline::default()
-    };
-    let outline = want_bookmarks.then_some(bookmarks.outline);
+    let mut bookmarks = bookmarks::BookmarkOutline::default();
+    let mut headings = Vec::new();
+    if want_bookmarks || info.is_some() {
+        let mut placed = bookmarks::place(&document, laid_out.collector);
+        if info.is_some()
+            && let Some(page) = document.page(0)
+        {
+            headings = placed.headings(page.dom());
+        }
+        if want_bookmarks {
+            bookmarks = placed.finish();
+        }
+    }
     let ascii_compatible = settings.ascii_compatible;
-    let (pdf, rotations) = paint::paint_document(
-        &document,
-        resources,
-        config,
-        outline,
-        document_url,
+    let options = paint::PaintOptions {
         settings,
+        outline: want_bookmarks.then_some(bookmarks.outline),
+        page_total: laid_out.page_total,
+        embed_info: info.is_some_and(|info| info.embed),
+        info: info.map(|_| {
+            let mut info = info::of_layout(&document, headings);
+            if laid_out.unsettled {
+                info.warnings.push(info::unsettled_page_total());
+            }
+            info
+        }),
+    };
+    let painted = paint::paint_document(
+        &document,
+        laid_out.resources,
+        config,
+        laid_out.document_url,
+        options,
     )?;
-    rotations.apply(
-        bookmarks::apply_open_state(pdf, &bookmarks.open)?,
+    let pdf = painted.rotations.apply(
+        bookmarks::apply_open_state(painted.pdf, &bookmarks.open)?,
         ascii_compatible,
-    )
+    )?;
+    Ok((pdf, painted.info))
 }
 
 #[cfg(test)]
@@ -391,54 +444,114 @@ fn layout_file(input: &Path, config: &Config, layout_config: LayoutConfig) -> Re
         config,
         &Renderer::new(RenderOptions::default())?,
         layout_config,
-        |status, _resources, _collector, _document_url| Ok(status),
+        config.effective_bookmarks(),
+        |laid_out| Ok(laid_out.status),
     )
 }
 
+/// Lay `source` out and pass the result to `consume`.
+///
+/// A document that shows its number of pages in the body is laid out again
+/// when that number cannot be filled in while drawing: see [`page_total`].
+/// `headings` collects the headings.
 fn with_layout<T>(
     source: Source<'_>,
     config: &Config,
     renderer: &Renderer<'_>,
     layout_config: LayoutConfig,
-    consume: impl FnOnce(
-        LayoutStatus,
-        &RenderResources<'_>,
-        bookmarks::BookmarkCollector,
-        &url::Url,
-    ) -> Result<T>,
+    headings: bool,
+    consume: impl FnOnce(LaidOut<'_, '_>) -> Result<T>,
 ) -> Result<T> {
     let options = &renderer.options;
-    with_resources(source, config, renderer, |resources, document_url| {
-        let html = source.html()?;
-        let document = parse_html_with_resources(html.as_ref(), resources)
-            .map_err(|error| Error::Layout(error.to_string()))?;
-        let registrations = if config.effective_bookmarks() {
-            bookmarks::registrations()
-        } else {
-            Vec::new()
-        };
-        let mut collector = bookmarks::BookmarkCollector::default();
-        let mut layout_options = LayoutOptions::new()
-            .resources(resources)
-            .svg_rendering(options.svg_rendering)
-            .svg_raster_scale(options.svg_raster_scale);
-        if config.effective_bookmarks() {
-            layout_options = layout_options.consumer_properties(&registrations, &mut collector);
+    let bundled_css = options.assets.map_or(&[][..], |bundle| &bundle.css);
+    let html = source.html()?;
+    let mut consume = Some(consume);
+    let mut attempt = page_total::Attempt::first();
+    loop {
+        let mut stylesheets = vec![attempt.stylesheet()];
+        if headings {
+            stylesheets.push(bookmarks::heading_stylesheet().to_owned());
         }
-        let defaults = page_defaults(config);
-        let layout_config = print_layout_config(config, layout_config);
-        let status = layout(&document, defaults, layout_config, layout_options)
-            .map_err(|error| Error::Layout(error.to_string()))?;
-        consume(status, resources, collector, document_url)
-    })
+        let outcome = with_resources(
+            source,
+            config,
+            renderer,
+            stylesheets,
+            |resources, document_url| {
+                let document = parse_html_with_resources(html.as_ref(), resources)
+                    .map_err(|error| Error::Layout(error.to_string()))?;
+                let usage = page_total::Usage::of(&document, bundled_css, headings, attempt);
+                if let Some(next) = attempt.reaching(&usage) {
+                    return Ok(ControlFlow::Continue(next));
+                }
+                let registrations = if headings {
+                    bookmarks::registrations()
+                } else {
+                    Vec::new()
+                };
+                let mut collector = bookmarks::BookmarkCollector::default();
+                let mut layout_options = LayoutOptions::new()
+                    .resources(resources)
+                    .svg_rendering(options.svg_rendering)
+                    .svg_raster_scale(options.svg_raster_scale);
+                if headings {
+                    layout_options =
+                        layout_options.consumer_properties(&registrations, &mut collector);
+                }
+                let defaults = page_defaults(config);
+                let layout_config = print_layout_config(config, layout_config.clone());
+                let status = layout(&document, defaults, layout_config, layout_options)
+                    .map_err(|error| Error::Layout(error.to_string()))?;
+                let mut page_total = None;
+                let mut unsettled = false;
+                if let LayoutStatus::Completed(document) = &status {
+                    match page_total::plan(document, usage, attempt) {
+                        page_total::Plan::Draw(fill) => page_total = fill,
+                        page_total::Plan::Again(next) => return Ok(ControlFlow::Continue(next)),
+                        page_total::Plan::Unsettled => {
+                            log::warn!("{}", page_total::UNSETTLED);
+                            unsettled = true;
+                        }
+                    }
+                }
+                let consume = consume.take().expect("a layout is consumed once");
+                consume(LaidOut {
+                    status,
+                    resources,
+                    collector,
+                    document_url,
+                    page_total,
+                    unsettled,
+                })
+                .map(ControlFlow::Break)
+            },
+        )?;
+        match outcome {
+            ControlFlow::Break(value) => return Ok(value),
+            ControlFlow::Continue(next) => attempt = next,
+        }
+    }
+}
+
+/// A laid-out document with what drawing it needs.
+struct LaidOut<'a, 'r> {
+    status: LayoutStatus,
+    resources: &'a RenderResources<'r>,
+    collector: bookmarks::BookmarkCollector,
+    document_url: &'a url::Url,
+    page_total: Option<page_total::Fill>,
+    /// Whether the document shows a wrong page total.
+    unsettled: bool,
 }
 
 /// Build the parse and layout resources for `source` and pass them to
-/// `consume` with the URL of the document.
+/// `consume` with the URL of the document. `stylesheets` have the user origin
+/// and come before those of the bundle.
 fn with_resources<T>(
     source: Source<'_>,
     config: &Config,
     renderer: &Renderer<'_>,
+    stylesheets: Vec<String>,
     consume: impl FnOnce(&RenderResources<'_>, &url::Url) -> Result<T>,
 ) -> Result<T> {
     let options = &renderer.options;
@@ -458,8 +571,8 @@ fn with_resources<T>(
         // device pixel per CSS pixel; layout, painting and streaming all build
         // their resources here, so they agree on the snapped widths.
         .border_width_device_scale(Some(1.0));
-    if config.effective_bookmarks() {
-        resources = resources.stylesheet(bookmarks::heading_stylesheet());
+    for stylesheet in stylesheets {
+        resources = resources.stylesheet(stylesheet);
     }
     if let Some(bundle) = options.assets {
         for css in &bundle.css {
@@ -594,8 +707,10 @@ mod bookmarks;
 
 mod tagging;
 
+mod info;
 mod merge;
 mod orientation;
+mod page_total;
 mod stream;
 
 pub use stream::render_streaming;

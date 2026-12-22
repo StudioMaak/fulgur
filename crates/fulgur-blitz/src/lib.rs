@@ -368,7 +368,7 @@ pub(crate) const MARGIN_BOX_MISS_OVERHEAD_BYTES: usize = 4 * 1024;
 /// anyway, so clearing only stops it from being retained once per page.
 pub(crate) const MAX_MARGIN_BOX_CACHE_ENTRIES: usize = 32;
 
-pub use fulgur_core::{asset, config, error, image, inspect, layout, units};
+pub use fulgur_core::{asset, config, error, image, info, inspect, layout, units};
 
 pub mod background;
 pub mod blitz_adapter;

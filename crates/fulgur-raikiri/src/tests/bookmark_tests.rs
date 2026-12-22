@@ -241,12 +241,17 @@ fn bookmark_collection_is_discarded_on_abort_or_observer_error() {
             .map_err(|error| Error::Layout(error.to_string()))
             .and_then(|status| {
                 draw(
-                    status,
-                    &resources,
+                    LaidOut {
+                        status,
+                        resources: &resources,
+                        collector,
+                        document_url: &url::Url::parse("file:///input.html").unwrap(),
+                        page_total: None,
+                        unsettled: false,
+                    },
                     &Config::builder().bookmarks(true).build(),
-                    collector,
-                    &url::Url::parse("file:///input.html").unwrap(),
                     Default::default(),
+                    None,
                 )
             });
         assert!(matches!(result, Err(Error::Layout(_))));
@@ -266,16 +271,8 @@ fn bookmark_with_layout_discards_already_aborted_result() {
         LayoutConfig::builder()
             .signal(Some(controller.signal.clone()))
             .build(),
-        |status, resources, collector, document_url| {
-            draw(
-                status,
-                resources,
-                &config,
-                collector,
-                document_url,
-                Default::default(),
-            )
-        },
+        true,
+        |laid_out| draw(laid_out, &config, Default::default(), None),
     );
     assert!(matches!(result, Err(Error::Layout(_))));
 }

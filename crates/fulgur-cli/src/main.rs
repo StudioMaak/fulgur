@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use fulgur::asset::AssetBundle;
 use fulgur::config::{Margin, PageSize};
 use fulgur::engine::Engine;
+use fulgur::info::{self, InfoOptions, RenderOutput};
 use fulgur::{Backend, EngineExt};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -193,6 +194,17 @@ enum Commands {
         #[arg(long, requires = "input", conflicts_with_all = ["stdin", "tagged", "pdf_ua"])]
         stream: bool,
 
+        /// Write what was rendered to a JSON file: pages, positions of elements
+        /// with an id, headings, links and warnings (Raikiri only).
+        #[arg(long, value_name = "FILE", conflicts_with = "stream")]
+        info: Option<PathBuf>,
+
+        /// Attach the same JSON to the PDF (Raikiri only). Anyone who gets the
+        /// PDF can read it, and it can hold file paths:
+        /// `fulgur info --remove` takes it out again.
+        #[arg(long, conflicts_with = "stream")]
+        embed_info: bool,
+
         /// Generate PDF bookmarks (outline) from h1-h6 headings.
         #[arg(long)]
         bookmarks: bool,
@@ -214,6 +226,21 @@ enum Commands {
         /// Output JSON file (default: stdout)
         #[arg(short, long)]
         output: Option<PathBuf>,
+    },
+    /// Show the render information attached to a PDF by `render --embed-info`
+    Info {
+        /// Input PDF file
+        #[arg()]
+        input: PathBuf,
+
+        /// Output JSON file (default: stdout)
+        #[arg(short, long, conflicts_with = "remove")]
+        output: Option<PathBuf>,
+
+        /// Write a copy of the PDF without the information to this file
+        /// instead (the input file itself is allowed)
+        #[arg(long, value_name = "FILE")]
+        remove: Option<PathBuf>,
     },
     /// Template utilities (powered by MiniJinja)
     Template {
@@ -245,6 +272,33 @@ enum TemplateCommands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+}
+
+/// Print or write the render information attached to `input`, or write the
+/// PDF without it to `remove`.
+fn show_info(input: &Path, output: Option<&Path>, remove: Option<&Path>) -> fulgur::Result<()> {
+    let pdf = std::fs::read(input)?;
+    if let Some(path) = remove {
+        let clean = info::remove_embedded(&pdf)?.ok_or_else(no_render_info)?;
+        std::fs::write(path, clean)?;
+        eprintln!("PDF written to {}", path.display());
+        return Ok(());
+    }
+    let json = info::read_embedded(&pdf)?
+        .ok_or_else(no_render_info)?
+        .to_json()?;
+    match output {
+        Some(path) => {
+            std::fs::write(path, json)?;
+            eprintln!("Render information written to {}", path.display());
+        }
+        None => println!("{json}"),
+    }
+    Ok(())
+}
+
+fn no_render_info() -> fulgur::Error {
+    fulgur::Error::Other("the PDF has no render information".into())
 }
 
 fn parse_page_size(s: &str) -> PageSize {
@@ -435,6 +489,8 @@ fn main() {
             data,
             engine: engine_choice,
             stream,
+            info: info_output,
+            embed_info,
             bookmarks,
             tagged,
             pdf_ua,
@@ -456,6 +512,20 @@ fn main() {
 
             if stream && engine_choice != EngineChoice::Raikiri {
                 eprintln!("Error: --stream requires --engine raikiri");
+                std::process::exit(1);
+            }
+
+            let want_info = info_output.is_some() || embed_info;
+            if want_info && engine_choice != EngineChoice::Raikiri {
+                eprintln!("Error: --info and --embed-info require --engine raikiri");
+                std::process::exit(1);
+            }
+
+            if info_output
+                .as_ref()
+                .is_some_and(|path| path.as_os_str() == "-" || *path == output)
+            {
+                eprintln!("Error: --info needs a file of its own");
                 std::process::exit(1);
             }
 
@@ -647,16 +717,43 @@ fn main() {
                 iso
             };
 
-            let pdf = match source {
-                RenderInput::Stream(path) => engine.render_streaming_with(backend, path),
-                RenderInput::Template if stream => engine.render_template_streaming_with(backend),
-                RenderInput::Template => engine.render_template_with(backend),
-                RenderInput::Html(html) => engine.render_html_with(backend, &html),
+            let options = InfoOptions::new().embed(embed_info);
+            let with_info = |output: RenderOutput| (output.pdf, Some(output.info));
+            let (pdf, info) = match source {
+                RenderInput::Template if want_info => engine
+                    .render_template_with_info(backend, options)
+                    .map(with_info),
+                RenderInput::Html(html) if want_info => engine
+                    .render_html_with_info(backend, &html, options)
+                    .map(with_info),
+                RenderInput::Stream(path) => engine
+                    .render_streaming_with(backend, path)
+                    .map(|pdf| (pdf, None)),
+                RenderInput::Template if stream => engine
+                    .render_template_streaming_with(backend)
+                    .map(|pdf| (pdf, None)),
+                RenderInput::Template => {
+                    engine.render_template_with(backend).map(|pdf| (pdf, None))
+                }
+                RenderInput::Html(html) => engine
+                    .render_html_with(backend, &html)
+                    .map(|pdf| (pdf, None)),
             }
             .unwrap_or_else(|e| {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             });
+
+            if let (Some(path), Some(info)) = (&info_output, &info) {
+                let written = info
+                    .to_json()
+                    .and_then(|json| Ok(std::fs::write(path, json)?));
+                written.unwrap_or_else(|e| {
+                    eprintln!("Error writing to {}: {e}", path.display());
+                    std::process::exit(1);
+                });
+                eprintln!("Render information written to {}", path.display());
+            }
 
             if to_stdout {
                 #[cfg(unix)]
@@ -707,6 +804,16 @@ fn main() {
                 eprintln!("Inspection JSON written to {}", output_path.display());
             } else {
                 println!("{json}");
+            }
+        }
+        Commands::Info {
+            input,
+            output,
+            remove,
+        } => {
+            if let Err(e) = show_info(&input, output.as_deref(), remove.as_deref()) {
+                eprintln!("Error: {}: {e}", input.display());
+                std::process::exit(1);
             }
         }
         Commands::Template { command } => match command {

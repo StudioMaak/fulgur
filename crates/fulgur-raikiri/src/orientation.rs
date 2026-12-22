@@ -23,7 +23,7 @@ impl Rotations {
     /// not upright.
     pub(crate) fn add(&mut self, page: &Page<'_>) {
         if let Some(degrees) = degrees(page.page_style().page_orientation()) {
-            self.turned.push((self.pages, degrees));
+            self.turned.push((self.pages, i64::from(degrees)));
         }
         self.pages += 1;
     }
@@ -54,7 +54,7 @@ impl Rotations {
 
 /// The clockwise `/Rotate` of `rotation`, or `None` when the page stays
 /// upright. `rotate-left` turns the page counter-clockwise.
-fn degrees(rotation: Option<PageRotation>) -> Option<i64> {
+pub(crate) fn degrees(rotation: Option<PageRotation>) -> Option<u32> {
     match rotation? {
         PageRotation::RotateLeft => Some(270),
         PageRotation::RotateRight => Some(90),

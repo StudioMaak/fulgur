@@ -8,6 +8,7 @@ use super::raster::{BackgroundLayer, SvgChoice};
 use super::shape::{self, Edges, RoundedRect};
 use super::surface::Surface;
 use super::{FontCache, RootSpace, fill, paint_body, paint_glyph_run, paints_glyphs, raster, svg};
+use crate::page_total;
 use crate::tagging::{Tags, Target, margin_box_artifact};
 use fulgur_core::{Error, Result};
 use krilla::geom::Transform;
@@ -185,18 +186,22 @@ fn paint_box(
             running.origin.0,
             running.origin.1,
         ));
+        let running_page = running.layout.page();
+        let mut runs = running_page.text_runs();
+        let filled = fonts.fill_page_total(&runs, |node| running.layout.source_node(node));
+        page_total::apply(&mut runs, &filled);
         // The whole box is one artifact, and marked content does not nest,
         // so the running element is drawn without tags of its own.
         let painted = paint_body(
             surface,
-            &running.layout.page(),
+            &running_page,
             RootSpace::Plain,
             fonts,
             svg,
             raster,
             &mut Tags::disabled(),
             None,
-            &running.layout.page().text_runs(),
+            &runs,
         );
         surface.pop();
         if clip.is_some() {

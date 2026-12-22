@@ -1,5 +1,6 @@
 //! Selection of the layout backend used to render HTML.
 
+use crate::info::{InfoOptions, RenderOutput};
 use crate::{Engine, Error, PageLayout, Result};
 use std::path::Path;
 
@@ -40,6 +41,33 @@ pub trait EngineExt: sealed::Sealed {
     ///   Without installed or bundled fonts, graphics can still render,
     ///   but HTML text without a usable face produces an asset error.
     fn render_html_with(&self, backend: Backend, html: &str) -> Result<Vec<u8>>;
+
+    /// Renders `html` and returns what is known about the PDF with it: its
+    /// pages, where the elements with an `id` are, headings, links and
+    /// warnings. The PDF is the one [`render_html_with`](Self::render_html_with)
+    /// makes, unless [`InfoOptions::embed`] attaches the information to it.
+    ///
+    /// # Errors
+    /// Only the Raikiri backend supports it, with the `raikiri` feature.
+    /// Rendering errors are those of `render_html_with`.
+    fn render_html_with_info(
+        &self,
+        backend: Backend,
+        html: &str,
+        options: InfoOptions,
+    ) -> Result<RenderOutput>;
+
+    /// Expands the engine's template with its data and renders the result as
+    /// [`render_html_with_info`](Self::render_html_with_info) does.
+    ///
+    /// # Errors
+    /// Returns `Error::Template` when no template is set, and the errors of
+    /// `render_html_with_info`.
+    fn render_template_with_info(
+        &self,
+        backend: Backend,
+        options: InfoOptions,
+    ) -> Result<RenderOutput>;
 
     /// Reads an HTML file incrementally and paints pages as they become final.
     /// Returns the complete PDF in memory. Relative resources resolve under
@@ -134,6 +162,34 @@ impl EngineExt for Engine {
                 raikiri_renderer(self)?.render_html(html, self.base_path(), self.config())
             }
         }
+    }
+
+    fn render_html_with_info(
+        &self,
+        backend: Backend,
+        html: &str,
+        options: InfoOptions,
+    ) -> Result<RenderOutput> {
+        match (backend, html, options) {
+            (Backend::Blitz, _, _) => Err(Error::Other(
+                "render information requires the Raikiri backend".into(),
+            )),
+            #[cfg(feature = "raikiri")]
+            (Backend::Raikiri, html, options) => raikiri_renderer(self)?.render_html_with_info(
+                html,
+                self.base_path(),
+                self.config(),
+                options,
+            ),
+        }
+    }
+
+    fn render_template_with_info(
+        &self,
+        backend: Backend,
+        options: InfoOptions,
+    ) -> Result<RenderOutput> {
+        self.render_html_with_info(backend, &self.expand_template()?, options)
     }
 
     fn render_streaming_with(&self, backend: Backend, input: &Path) -> Result<Vec<u8>> {

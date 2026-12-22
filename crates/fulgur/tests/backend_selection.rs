@@ -17,6 +17,15 @@ fn blitz_backend_matches_render() {
 }
 
 #[test]
+fn blitz_has_no_render_information() {
+    let options = fulgur::info::InfoOptions::new();
+    let result = Engine::builder()
+        .build()
+        .render_html_with_info(Backend::Blitz, HTML, options);
+    assert!(matches!(result, Err(fulgur::Error::Other(_))));
+}
+
+#[test]
 fn expand_template_to_reports_buffered_write_failure() {
     // The short output fits in the buffer. Only flushing reaches the full slice.
     let engine = Engine::builder().template("short.html", "hello").build();
@@ -488,6 +497,24 @@ mod raikiri {
                 );
             }
         }
+    }
+
+    #[test]
+    fn raikiri_returns_render_information_for_html_and_templates() {
+        let options = fulgur::info::InfoOptions::new();
+        let html = pinned()
+            .build()
+            .render_html_with_info(Backend::Raikiri, "<h1 id=a>Ada</h1>", options)
+            .unwrap();
+        assert_eq!(html.info.page_count, 1);
+        assert_eq!(html.info.headings[0].text, "Ada");
+        let template = pinned()
+            .template("t.html", "<h1 id=a>{{ name }}</h1>")
+            .data(serde_json::json!({ "name": "Ada" }))
+            .build()
+            .render_template_with_info(Backend::Raikiri, options)
+            .unwrap();
+        assert_eq!(template, html);
     }
 
     #[test]

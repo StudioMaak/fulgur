@@ -19,6 +19,7 @@ pub mod asset;
 pub mod config;
 pub mod error;
 pub mod image;
+pub mod info;
 pub mod inspect;
 pub mod layout;
 pub mod tagging;
@@ -27,6 +28,7 @@ pub mod units;
 pub use asset::AssetBundle;
 pub use config::{Config, ConfigBuilder, Margin, PageSize};
 pub use error::{Error, Result};
+pub use info::{InfoOptions, RenderInfo, RenderOutput};
 pub use layout::{PageGeometry, PageLayout};
 
 /// Upper bound on how many `/Parent` references [`inspect::resolve_page_resources`]

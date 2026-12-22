@@ -33,6 +33,7 @@ engine.
 |---|---|---|---|---|
 | GCPM: margin boxes, `counter(page)` / `counter(pages)` | yes | Supported | Partial | Raikiri draws backgrounds, solid borders and horizontal text with decorations, including underlines and line-through on page counters. Vertical margin-box text remains unsupported in both engines. Counters other than `page` / `pages` resolve to `0` in both engines (see [Counters in `@page` margin boxes](#counters-in-page-margin-boxes)). |
 | GCPM: running elements (`position: running()` / `element()`) | yes | Partial | Supported | Blitz also paints the running element in the page body; Raikiri shows it only in the margin box (see [Intentional differences](#intentional-differences)). |
+| GCPM: `counter(pages)` in the document body | yes | Resolves to `0` | Supported | Raikiri fills in totals of two digits while drawing. Other totals and uses that cannot be filled in lay the document out again. With `--stream` it resolves to `0`. |
 | GCPM: named strings (`string-set` / `string()`) | yes | Partial | Supported | Blitz does not accept `counter()` in `string-set`. Raikiri resolves `string()` to the value for each page. |
 | GCPM: `target-counter()` / `leader()` tables of contents | yes | Supported | Supported | |
 | GCPM: page selectors (`:first`, `:left`, `:right`) and named pages | yes | Partial | Supported | Blitz places `:right` page margin boxes incorrectly (see [Intentional differences](#intentional-differences)). |
