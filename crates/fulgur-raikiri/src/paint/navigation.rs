@@ -26,20 +26,6 @@ pub(crate) enum Area {
     Quad(Quadrilateral),
 }
 
-impl Area {
-    /// The rectangle around the area: left, top, width and height.
-    pub(crate) fn bounds(&self) -> (f32, f32, f32, f32) {
-        let corners = Quadrilateral::from(*self).0;
-        let edge = |of: fn(&Point) -> f32| {
-            let values = corners.iter().map(of);
-            let low = values.clone().fold(f32::INFINITY, f32::min);
-            (low, values.fold(f32::NEG_INFINITY, f32::max) - low)
-        };
-        let ((x, width), (y, height)) = (edge(|point| point.x), edge(|point| point.y));
-        (x, y, width, height)
-    }
-}
-
 impl From<Area> for Quadrilateral {
     fn from(area: Area) -> Self {
         match area {

@@ -1,3 +1,4 @@
+use super::page_total_tests::bundle;
 use super::*;
 use fulgur_core::info::{self, WarningKind};
 
@@ -10,10 +11,7 @@ fn rendered(html: &str, options: InfoOptions) -> RenderOutput {
 }
 
 fn rendered_with(html: &str, options: InfoOptions, base_dir: Option<&Path>) -> RenderOutput {
-    let mut bundle = AssetBundle::new();
-    bundle
-        .add_font_bytes(include_bytes!("../../../../examples/.fonts/NotoSans-Regular.ttf").to_vec())
-        .unwrap();
+    let bundle = bundle();
     Renderer::new(RenderOptions {
         assets: Some(&bundle),
         system_fonts: base_dir.is_some(),
@@ -217,10 +215,7 @@ fn a_clean_document_has_no_warnings() {
 fn asking_for_information_does_not_change_the_pdf() {
     let html = format!("{PAGE}<h1 id=a>A</h1><a href='#a'>a</a>");
     let output = rendered(&html, InfoOptions::new());
-    let mut bundle = AssetBundle::new();
-    bundle
-        .add_font_bytes(include_bytes!("../../../../examples/.fonts/NotoSans-Regular.ttf").to_vec())
-        .unwrap();
+    let bundle = bundle();
     let options = RenderOptions {
         assets: Some(&bundle),
         system_fonts: false,

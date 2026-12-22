@@ -4,7 +4,8 @@ use super::*;
 
 const FONT: &[u8] = include_bytes!("../../../../examples/.fonts/NotoSans-Regular.ttf");
 
-fn bundle() -> AssetBundle {
+/// The bundled Noto Sans.
+pub(super) fn bundle() -> AssetBundle {
     let mut bundle = AssetBundle::new();
     bundle.add_font_bytes(FONT.to_vec()).unwrap();
     bundle
@@ -18,6 +19,7 @@ fn document(pages: usize, css: &str) -> String {
 }
 
 /// The PDF of `html`, and whether the total was filled in while drawing.
+/// The total must not be in doubt.
 fn drawn(html: &str) -> (Vec<u8>, bool) {
     drawn_with(html, &bundle(), false)
 }
@@ -131,7 +133,8 @@ fn text_that_looks_like_the_placeholder_is_left_alone() {
         "#total::before { content: '88 ' } #total::after { content: counter(pages) }
          #total + p::after { content: ' 88' }",
     ));
-    assert!(filled);
+    // It is not known to be the document's own, so it is not filled in.
+    assert!(!filled);
     assert_eq!(text(&pdf, 1).replace(char::is_whitespace, ""), "8812");
     assert_eq!(text(&pdf, 2).replace(char::is_whitespace, ""), "x88");
 }
@@ -198,6 +201,7 @@ fn a_document_that_hides_the_counter_still_shows_the_total() {
         "html { counter-set: chapter 1 }",
         "* { counter-set: none }",
         "html { all: initial }",
+        "html { display: contents }",
         "#total::after { counter-set: x 1 }",
         "html { counter-set: x 1 } #total { counter-set: x 1 }",
     ] {
@@ -215,18 +219,45 @@ fn a_document_that_hides_the_counter_still_shows_the_total() {
     assert!(text(&pdf, 5).contains("of 12"));
 }
 
+/// The PDF of `html`, and whether it comes with a warning about the total.
+fn with_warning(html: &str) -> (Vec<u8>, bool) {
+    let bundle = bundle();
+    let renderer = Renderer::new(RenderOptions {
+        assets: Some(&bundle),
+        system_fonts: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let options = fulgur_core::info::InfoOptions::new();
+    let output = renderer
+        .render_html_with_info(html, None, &Config::default(), options)
+        .unwrap();
+    let warned = output
+        .info
+        .warnings
+        .iter()
+        .any(|warning| warning.kind == fulgur_core::info::WarningKind::PageTotalUnsettled);
+    (output.pdf, warned)
+}
+
 #[test]
 fn a_counter_of_the_document_named_pages_is_left_alone() {
+    let after = "#total::after { content: counter(pages) }";
     for (css, expected) in [
-        ("#total { counter-increment: pages 7 }", "7"),
+        ("body { counter-increment: pages 7 }", "7"),
         ("html { counter-reset: pages 66 }", "66"),
         ("html { counter-set: pages 5 }", "5"),
         ("body { counter-reset: pages 88 }", "88"),
+        ("html { counter-reset: pages }", "0"),
+        ("html { counter-reset: pages 12 }", "12"),
+        (
+            "body { counter-reset: pages 11; counter-increment: pages }",
+            "12",
+        ),
     ] {
-        let after = "#total::after { content: counter(pages) }";
-        let (pdf, filled) = drawn(&document(12, &format!("{css} {after}")));
-        assert!(!filled, "{css}");
+        let (pdf, warned) = with_warning(&document(12, &format!("{css} {after}")));
         assert_eq!(text(&pdf, 1), expected, "{css}");
+        assert!(warned, "{css}");
     }
 }
 
@@ -278,7 +309,7 @@ fn a_bookmark_label_shows_the_total() {
 fn a_total_in_the_margin_boxes_alone_needs_one_layout() {
     // The placeholder is only filled in or laid out again for the body.
     let footer = "@page { @bottom-right { content: counter(page) '/' counter(pages) } }
-                  /* pages */ .pages { color: red }
+                  /* counter(pages) */ .pages { page: pages }
                   @media (max-width: 600px) { p { color: red } }";
     let html = document(3, footer);
     let bundle = bundle();
@@ -293,13 +324,14 @@ fn a_total_in_the_margin_boxes_alone_needs_one_layout() {
         base_dir: None,
     };
     let config = Config::default();
-    let resources = |resources: &RenderResources<'_>, _: &url::Url| {
-        let document = parse_html_with_resources(html.as_bytes(), resources).unwrap();
-        let usage = page_total::Usage::of(&document, &[], false, page_total::Attempt::first());
+    let resources = |shared: &SharedResources<'_>, _: &url::Url| {
+        let resources = shared.with_stylesheets(&[]);
+        let document = parse_html_with_resources(html.as_bytes(), &resources).unwrap();
+        let usage = page_total::Usage::of(&document, &[], true, page_total::Attempt::first());
         assert!(usage.is_nowhere());
         Ok(())
     };
-    with_resources(source, &config, &renderer, Vec::new(), resources).unwrap();
+    with_resources(source, &config, &renderer, resources).unwrap();
 }
 
 #[test]
@@ -316,4 +348,151 @@ fn kerning_around_the_total_is_that_of_its_own_digits() {
         let (pdf, _) = drawn(&html("counter(pages)"));
         assert!(pdf == drawn(&html(&format!("'{pages}'"))).0, "{pages}");
     }
+}
+
+#[test]
+fn a_total_that_is_not_plain_is_laid_out_again() {
+    let mut bundle = bundle();
+    bundle
+        .add_font_bytes(
+            include_bytes!("../../../../examples/.fonts/NotoSansJP-Regular.otf").to_vec(),
+        )
+        .unwrap();
+    let after = "#total::after { content: counter(pages) ' of' }";
+    let header = "@page { @top-left { content: element(header) } }";
+    for (pages, css) in [
+        // Layout has another viewport than the cascade that is read.
+        (
+            13,
+            format!(
+                "{header} {after} @media (min-width: 1px) {{ #total {{ position: running(header) }} }}"
+            ),
+        ),
+        (
+            12,
+            format!("{after} @media (min-width: 1px) {{ html {{ counter-set: c 1 }} }}"),
+        ),
+        (
+            10,
+            format!("{after} #total::first-line {{ font-variant-numeric: slashed-zero }}"),
+        ),
+    ] {
+        let (pdf, filled) = drawn_with(&document(pages, &css), &bundle, false);
+        assert!(!filled, "{css}");
+        let total = lopdf::Document::load_mem(&pdf).unwrap().get_pages().len();
+        assert!(text(&pdf, 1).contains(&format!("{total} of")), "{css}");
+    }
+    let full_width = |total: &str| {
+        document(
+            12,
+            &format!(
+                "body {{ font-family: 'Noto Sans', 'Noto Sans JP' }}
+                 #total::first-line {{ text-transform: full-width }}
+                 #total::after {{ content: {total} }}"
+            ),
+        )
+    };
+    let (pdf, _) = drawn_with(&full_width("counter(pages)"), &bundle, false);
+    assert!(pdf == drawn_with(&full_width("'12'"), &bundle, false).0);
+}
+
+#[test]
+fn a_marker_shows_the_total_its_list_has() {
+    let html = |total: &str| {
+        document(
+            12,
+            &format!(
+                "html {{ counter-set: c 1 }} li {{ counter-set: x 1 }}
+                 li::marker {{ content: {total} ' ' }}"
+            ),
+        )
+        .replace("<p id=total></p>", "<ul><li>a</ul>")
+    };
+    let (pdf, _) = drawn(&html("counter(pages)"));
+    assert!(pdf == drawn(&html("'12'")).0);
+}
+
+#[test]
+fn a_label_from_an_imported_stylesheet_shows_the_total() {
+    let mut bundle = bundle();
+    bundle.add_css("@import 'labels.css';");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("labels.css"),
+        "h1 { bookmark-label: 'n ' counter(pages) }",
+    )
+    .unwrap();
+    let html = document(12, "").replace("<p id=total>", "<h1>T</h1>");
+    let renderer = Renderer::new(RenderOptions {
+        assets: Some(&bundle),
+        system_fonts: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let info = renderer
+        .render_html_with_info(
+            &html,
+            Some(dir.path()),
+            &Config::default(),
+            fulgur_core::info::InfoOptions::new(),
+        )
+        .unwrap()
+        .info;
+    assert_eq!(info.headings[0].text, "n 12");
+}
+
+#[test]
+fn a_total_that_the_document_hides_is_a_warning() {
+    let warns = |css: &str, rest: &str| with_warning(&format!("{}{rest}", document(12, css))).1;
+    let after = "#total::after { content: counter(pages) }";
+    assert!(warns(
+        &format!(".x {{ counter-increment: pages }} {after}"),
+        "<i class=x></i>"
+    ));
+    assert!(warns(
+        "* { counter-set: none } h1 { bookmark-label: 'n ' counter(pages) }",
+        "<h1>T</h1>"
+    ));
+    assert!(!warns(after, ""));
+    // Layout applies one of these queries, the cascade that is read the other.
+    for query in ["(max-width: 600px)", "(min-width: 700px)"] {
+        assert!(warns(
+            &format!("@media {query} {{ body {{ counter-reset: pages }} }} {after}"),
+            ""
+        ));
+    }
+    // A counter that is not shown is not in doubt.
+    assert!(!warns("body { counter-reset: pages }", ""));
+}
+
+#[test]
+fn a_total_from_a_style_attribute_is_shown() {
+    let (pdf, _) = drawn(&format!(
+        "{}<p style=\"--l: 'of ' counter(pages)\"></p>",
+        document(
+            12,
+            "@media (min-width: 700px) { p::after { content: var(--l) } }"
+        )
+    ));
+    let last = (1..=12).map(|page| text(&pdf, page)).collect::<String>();
+    assert!(last.contains("of 12"), "{last}");
+    let bundle = bundle();
+    let info = Renderer::new(RenderOptions {
+        assets: Some(&bundle),
+        system_fonts: false,
+        ..Default::default()
+    })
+    .unwrap()
+    .render_html_with_info(
+        &format!(
+            "{}<h1 style=\"--l: 'n ' counter(pages)\">T</h1>",
+            document(12, "h1 { bookmark-label: var(--l) }")
+        ),
+        None,
+        &Config::default(),
+        fulgur_core::info::InfoOptions::new(),
+    )
+    .unwrap()
+    .info;
+    assert_eq!(info.headings[0].text, "n 12");
 }

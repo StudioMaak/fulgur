@@ -22,7 +22,8 @@ pub const ATTACHMENT_NAME: &str = "fulgur-render-info.json";
 /// changes meaning, not when one is added.
 pub const FORMAT_VERSION: u32 = 1;
 
-/// The most bytes any stream of a PDF that is read may decompress to.
+/// The most bytes any stream of a PDF that is read may decompress to. More
+/// than `inspect` allows: the information on a long document is one stream.
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
 /// A rendered PDF and what is known about it.
@@ -246,8 +247,8 @@ pub enum WarningKind {
     ResourceNotLoaded,
     /// Text that is in the document but not in the PDF.
     TextNotDrawn,
-    /// `counter(pages)` shows a wrong total, because the right one changes
-    /// the number of pages.
+    /// `counter(pages)` may show a wrong total: the document changes that
+    /// counter, or the right total changes the number of pages.
     PageTotalUnsettled,
     /// Something is drawn or placed other than asked.
     Layout,

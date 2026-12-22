@@ -86,7 +86,7 @@ fn elements(document: &DocumentLayout) -> Vec<ElementInfo> {
                     (rect.x, bottom),
                 ]
                 .map(|corner| space.apply(transform.apply(corner)));
-                areas.extend(bounds(page.index(), corners.into_iter().flatten()));
+                areas.extend(area(page.index(), corners.into_iter().flatten(), pt));
             }
         }
     }
@@ -109,29 +109,31 @@ fn elements(document: &DocumentLayout) -> Vec<ElementInfo> {
         .collect()
 }
 
-/// The rectangle with `x`, `y`, width and height in pt, on the page with
-/// `index`.
-fn area(index: u32, [x, y, width, height]: [f32; 4]) -> Area {
-    let mut area = Area::default();
-    area.page = index + 1;
-    area.x = x;
-    area.y = y;
-    area.width = width;
-    area.height = height;
-    area
-}
-
-/// The rectangle around `points`, in px on the page with `index`.
-fn bounds(index: u32, points: impl Iterator<Item = (f32, f32)>) -> Option<Area> {
+/// The rectangle around `points` on the page with `index`. `to_pt` converts
+/// their unit.
+fn area(
+    index: u32,
+    points: impl Iterator<Item = (f32, f32)>,
+    to_pt: impl Fn(f32) -> f32,
+) -> Option<Area> {
     let around = points.fold(None, |around: Option<[f32; 4]>, (x, y)| {
         let [left, top, right, bottom] = around.unwrap_or([x, y, x, y]);
         Some([left.min(x), top.min(y), right.max(x), bottom.max(y)])
     });
     let [left, top, right, bottom] = around?;
-    [left, top, right, bottom]
+    if ![left, top, right, bottom]
         .iter()
         .all(|value| value.is_finite())
-        .then(|| area(index, [left, top, right - left, bottom - top].map(pt)))
+    {
+        return None;
+    }
+    let mut area = Area::default();
+    area.page = index + 1;
+    area.x = to_pt(left);
+    area.y = to_pt(top);
+    area.width = to_pt(right - left);
+    area.height = to_pt(bottom - top);
+    Some(area)
 }
 
 /// `link` on the page with `index`, which goes to `target_page`.
@@ -146,9 +148,13 @@ pub(crate) fn link(link: &PageLink, index: u32, target_page: Option<usize>) -> L
     info.areas = link
         .areas
         .iter()
-        .map(|part| {
-            let (x, y, width, height) = part.bounds();
-            area(index, [x, y, width, height])
+        .filter_map(|part| {
+            let corners = krilla::geom::Quadrilateral::from(*part).0;
+            area(
+                index,
+                corners.iter().map(|corner| (corner.x, corner.y)),
+                |pt| pt,
+            )
         })
         .collect();
     info
@@ -178,11 +184,17 @@ fn warnings(document: &DocumentLayout) -> Vec<Warning> {
             }
         }
     }
-    let mut warnings: Vec<Warning> = Vec::new();
+    let mut warnings = Vec::new();
+    let mut seen = HashSet::new();
     for warning in document.warnings() {
         let pages = warning.node_id.and_then(|node| pages.get(&node));
         let warning = layout_warning(warning, pages.into_iter().flatten().copied().collect());
-        if !warnings.contains(&warning) {
+        let key = (
+            warning.message.clone(),
+            warning.url.clone(),
+            warning.pages.clone(),
+        );
+        if seen.insert(key) {
             warnings.push(warning);
         }
     }

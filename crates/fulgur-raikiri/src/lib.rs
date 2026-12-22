@@ -16,7 +16,6 @@ use raikiri_html::{
 };
 use raikiri_traits::PageBox;
 use std::borrow::Cow;
-use std::ops::ControlFlow;
 use std::path::Path;
 
 /// Rendering resources for the Raikiri development backend.
@@ -465,72 +464,64 @@ fn with_layout<T>(
     let options = &renderer.options;
     let bundled_css = options.assets.map_or(&[][..], |bundle| &bundle.css);
     let html = source.html()?;
-    let mut consume = Some(consume);
     let mut attempt = page_total::Attempt::first();
-    loop {
-        let mut stylesheets = vec![attempt.stylesheet()];
-        if headings {
-            stylesheets.push(bookmarks::heading_stylesheet().to_owned());
-        }
-        let outcome = with_resources(
-            source,
-            config,
-            renderer,
-            stylesheets,
-            |resources, document_url| {
-                let document = parse_html_with_resources(html.as_ref(), resources)
-                    .map_err(|error| Error::Layout(error.to_string()))?;
-                let usage = page_total::Usage::of(&document, bundled_css, headings, attempt);
-                if let Some(next) = attempt.reaching(&usage) {
-                    return Ok(ControlFlow::Continue(next));
-                }
-                let registrations = if headings {
-                    bookmarks::registrations()
-                } else {
-                    Vec::new()
-                };
-                let mut collector = bookmarks::BookmarkCollector::default();
-                let mut layout_options = LayoutOptions::new()
-                    .resources(resources)
-                    .svg_rendering(options.svg_rendering)
-                    .svg_raster_scale(options.svg_raster_scale);
-                if headings {
-                    layout_options =
-                        layout_options.consumer_properties(&registrations, &mut collector);
-                }
-                let defaults = page_defaults(config);
-                let layout_config = print_layout_config(config, layout_config.clone());
-                let status = layout(&document, defaults, layout_config, layout_options)
-                    .map_err(|error| Error::Layout(error.to_string()))?;
-                let mut page_total = None;
-                let mut unsettled = false;
-                if let LayoutStatus::Completed(document) = &status {
-                    match page_total::plan(document, usage, attempt) {
-                        page_total::Plan::Draw(fill) => page_total = fill,
-                        page_total::Plan::Again(next) => return Ok(ControlFlow::Continue(next)),
-                        page_total::Plan::Unsettled => {
-                            log::warn!("{}", page_total::UNSETTLED);
-                            unsettled = true;
-                        }
+    with_resources(source, config, renderer, |shared, document_url| {
+        loop {
+            let total = attempt.stylesheet();
+            let mut stylesheets = vec![total.as_str()];
+            if headings {
+                stylesheets.push(bookmarks::heading_stylesheet());
+            }
+            let resources = shared.with_stylesheets(&stylesheets);
+            let document = parse_html_with_resources(html.as_ref(), &resources)
+                .map_err(|error| Error::Layout(error.to_string()))?;
+            let usage = page_total::Usage::of(&document, bundled_css, headings, attempt);
+            if let Some(next) = attempt.reaching(&usage) {
+                attempt = next;
+                continue;
+            }
+            let registrations = if headings {
+                bookmarks::registrations()
+            } else {
+                Vec::new()
+            };
+            let mut collector = bookmarks::BookmarkCollector::default();
+            let mut layout_options = LayoutOptions::new()
+                .resources(&resources)
+                .svg_rendering(options.svg_rendering)
+                .svg_raster_scale(options.svg_raster_scale);
+            if headings {
+                layout_options = layout_options.consumer_properties(&registrations, &mut collector);
+            }
+            let defaults = page_defaults(config);
+            let layout_config = print_layout_config(config, layout_config.clone());
+            let status = layout(&document, defaults, layout_config, layout_options)
+                .map_err(|error| Error::Layout(error.to_string()))?;
+            let mut page_total = None;
+            let mut unsettled = false;
+            if let LayoutStatus::Completed(document) = &status {
+                match page_total::plan(document, usage, attempt) {
+                    page_total::Plan::Draw(fill) => page_total = fill,
+                    page_total::Plan::Again(next) => {
+                        attempt = next;
+                        continue;
+                    }
+                    page_total::Plan::Unsettled => {
+                        log::warn!("{}", page_total::UNSETTLED);
+                        unsettled = true;
                     }
                 }
-                let consume = consume.take().expect("a layout is consumed once");
-                consume(LaidOut {
-                    status,
-                    resources,
-                    collector,
-                    document_url,
-                    page_total,
-                    unsettled,
-                })
-                .map(ControlFlow::Break)
-            },
-        )?;
-        match outcome {
-            ControlFlow::Break(value) => return Ok(value),
-            ControlFlow::Continue(next) => attempt = next,
+            }
+            return consume(LaidOut {
+                status,
+                resources: &resources,
+                collector,
+                document_url,
+                page_total,
+                unsettled,
+            });
         }
-    }
+    })
 }
 
 /// A laid-out document with what drawing it needs.
@@ -540,19 +531,37 @@ struct LaidOut<'a, 'r> {
     collector: bookmarks::BookmarkCollector,
     document_url: &'a url::Url,
     page_total: Option<page_total::Fill>,
-    /// Whether the document shows a wrong page total.
+    /// Whether the document may show a wrong page total.
     unsettled: bool,
 }
 
-/// Build the parse and layout resources for `source` and pass them to
-/// `consume` with the URL of the document. `stylesheets` have the user origin
-/// and come before those of the bundle.
+/// The resources of one source, which its layouts share: files and images are
+/// loaded once.
+struct SharedResources<'a> {
+    base: RenderResources<'a>,
+    bundled_css: &'a [String],
+}
+
+impl<'a> SharedResources<'a> {
+    /// The resources to parse and lay out with. `stylesheets` have the user
+    /// origin and come before those of the bundle.
+    fn with_stylesheets(&self, stylesheets: &[&str]) -> RenderResources<'a> {
+        let bundled = self.bundled_css.iter().map(String::as_str);
+        stylesheets
+            .iter()
+            .copied()
+            .chain(bundled)
+            .fold(self.base.clone(), RenderResources::stylesheet)
+    }
+}
+
+/// Build the resources for `source` and pass them to `consume` with the URL
+/// of the document.
 fn with_resources<T>(
     source: Source<'_>,
     config: &Config,
     renderer: &Renderer<'_>,
-    stylesheets: Vec<String>,
-    consume: impl FnOnce(&RenderResources<'_>, &url::Url) -> Result<T>,
+    consume: impl FnOnce(&SharedResources<'_>, &url::Url) -> Result<T>,
 ) -> Result<T> {
     let options = &renderer.options;
     let fonts = renderer.fonts.clone();
@@ -571,14 +580,6 @@ fn with_resources<T>(
         // device pixel per CSS pixel; layout, painting and streaming all build
         // their resources here, so they agree on the snapped widths.
         .border_width_device_scale(Some(1.0));
-    for stylesheet in stylesheets {
-        resources = resources.stylesheet(stylesheet);
-    }
-    if let Some(bundle) = options.assets {
-        for css in &bundle.css {
-            resources = resources.stylesheet(css.clone());
-        }
-    }
     if let Some(fonts) = fonts {
         resources = resources.fonts(fonts);
     }
@@ -590,7 +591,11 @@ fn with_resources<T>(
     let resources = resources
         .replaced_resolver(&resolver)
         .image_pixel_source(&images);
-    consume(&resources, &document_url)
+    let shared = SharedResources {
+        base: resources,
+        bundled_css: options.assets.map_or(&[], |bundle| &bundle.css),
+    };
+    consume(&shared, &document_url)
 }
 
 /// Fulgur's default typeface, the generic `sans-serif` family, as a

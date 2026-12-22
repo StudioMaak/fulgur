@@ -90,60 +90,56 @@ pub(super) fn render_generated(
     produce: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<Vec<u8>> {
     let options = &renderer.options;
-    let stylesheets = config
-        .effective_bookmarks()
-        .then(|| bookmarks::heading_stylesheet().to_owned());
-    let stylesheets = stylesheets.into_iter().collect();
-    with_resources(
-        source,
-        config,
-        renderer,
-        stylesheets,
-        |resources, document_url| {
-            let failure = Rc::new(RefCell::new(None));
-            let registrations = if config.effective_bookmarks() {
-                bookmarks::registrations()
-            } else {
-                Vec::new()
-            };
-            let sink = PdfSink {
-                resources,
-                config,
-                settings: renderer.pdf_settings(config)?,
-                painter: None,
-                lang: None,
-                document_url,
-                outline: config.effective_bookmarks().then(OutlineBuilder::default),
-                pages: Vec::new(),
-                failure: Rc::clone(&failure),
-            };
-            let defaults = page_defaults(config);
-            let layout_config = crate::print_layout_config(config, LayoutConfig::default());
-            let mut stream = StreamingLayout::new(resources, defaults, layout_config, sink)
-                .consumer_properties(&registrations)
-                .svg_rendering(options.svg_rendering)
-                .svg_raster_scale(options.svg_raster_scale);
-            let mut feed = Feed {
-                stream: &mut stream,
-                error: None,
-            };
-            let mut out = BufWriter::with_capacity(READ_CHUNK, &mut feed);
-            let result = produce(&mut out).and_then(|()| out.flush().map_err(Error::from));
-            // Discard pending bytes on failure without retrying writes on drop.
-            let (feed, _) = out.into_parts();
-            if let Some(error) = feed.error.take() {
-                return Err(failure.take().unwrap_or_else(|| layout_error(error)));
-            }
-            result?;
-            match stream.finish() {
-                Ok(StreamStatus::Completed(result)) => result,
-                Ok(_) => Err(Error::Layout(
-                    "Raikiri layout was aborted or did not complete".into(),
-                )),
-                Err(error) => Err(failure.take().unwrap_or_else(|| layout_error(error))),
-            }
-        },
-    )
+    with_resources(source, config, renderer, |shared, document_url| {
+        let stylesheets: &[&str] = if config.effective_bookmarks() {
+            &[bookmarks::heading_stylesheet()]
+        } else {
+            &[]
+        };
+        let resources = &shared.with_stylesheets(stylesheets);
+        let failure = Rc::new(RefCell::new(None));
+        let registrations = if config.effective_bookmarks() {
+            bookmarks::registrations()
+        } else {
+            Vec::new()
+        };
+        let sink = PdfSink {
+            resources,
+            config,
+            settings: renderer.pdf_settings(config)?,
+            painter: None,
+            lang: None,
+            document_url,
+            outline: config.effective_bookmarks().then(OutlineBuilder::default),
+            pages: Vec::new(),
+            failure: Rc::clone(&failure),
+        };
+        let defaults = page_defaults(config);
+        let layout_config = crate::print_layout_config(config, LayoutConfig::default());
+        let mut stream = StreamingLayout::new(resources, defaults, layout_config, sink)
+            .consumer_properties(&registrations)
+            .svg_rendering(options.svg_rendering)
+            .svg_raster_scale(options.svg_raster_scale);
+        let mut feed = Feed {
+            stream: &mut stream,
+            error: None,
+        };
+        let mut out = BufWriter::with_capacity(READ_CHUNK, &mut feed);
+        let result = produce(&mut out).and_then(|()| out.flush().map_err(Error::from));
+        // Discard pending bytes on failure without retrying writes on drop.
+        let (feed, _) = out.into_parts();
+        if let Some(error) = feed.error.take() {
+            return Err(failure.take().unwrap_or_else(|| layout_error(error)));
+        }
+        result?;
+        match stream.finish() {
+            Ok(StreamStatus::Completed(result)) => result,
+            Ok(_) => Err(Error::Layout(
+                "Raikiri layout was aborted or did not complete".into(),
+            )),
+            Err(error) => Err(failure.take().unwrap_or_else(|| layout_error(error))),
+        }
+    })
 }
 
 /// A writer that hands every write to the streaming layout.
