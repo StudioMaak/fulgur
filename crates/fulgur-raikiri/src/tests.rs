@@ -1936,16 +1936,35 @@ fn margin_boxes_draw_their_backgrounds_borders_and_text_on_each_page() {
         second.split_whitespace().collect::<Vec<_>>(),
         ["p.2", "two"]
     );
-    // The margin box text is clipped to its border box (the 220 x 40 px
-    // top-center strip of the first page).
-    assert!(
-        clip_bounds(&operations).iter().any(|bounds| bounds
-            .iter()
-            .zip([40.0, 0.0, 260.0, 40.0])
-            .all(|(value, expected)| (value - expected).abs() < 0.01)),
-        "{:?}",
-        clip_bounds(&operations)
-    );
+}
+
+// spec: https://www.w3.org/TR/css-page-3/#margin-dimension
+// `overflow` applies to margin boxes, and its initial value is `visible`.
+#[test]
+fn margin_box_content_overflows_unless_the_box_clips_it() {
+    // The 220 x 40 px top-center strip.
+    let strip = |operations: &[lopdf::content::Operation]| {
+        clip_bounds(operations).iter().any(|bounds| {
+            bounds
+                .iter()
+                .zip([40.0, 0.0, 260.0, 40.0])
+                .all(|(value, expected)| (value - expected).abs() < 0.01)
+        })
+    };
+    for content in ["'text'", "element(hdr)"] {
+        let html = |overflow: &str| {
+            format!(
+                "<style>@page {{ size: 300px 200px; margin: 40px; \
+                   @top-center {{ content: {content}; {overflow} }} }} \
+                 .hdr {{ position: running(hdr); width: 240px; background: rgb(0, 128, 0) }}\
+                 </style><div class=hdr>header</div><p>body</p>"
+            )
+        };
+        let (_, visible) = operations(&html(""));
+        assert!(!strip(&visible), "{content}: {:?}", clip_bounds(&visible));
+        let (_, hidden) = operations(&html("overflow: hidden"));
+        assert!(strip(&hidden), "{content}: {:?}", clip_bounds(&hidden));
+    }
 }
 
 /// The `cm` operands of `operations` that come before a fill in `color`,

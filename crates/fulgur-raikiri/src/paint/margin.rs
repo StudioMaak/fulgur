@@ -2,6 +2,7 @@
 //! page: the painter only draws the resolved boxes.
 
 use super::canvas::root;
+use super::clip::clip_path;
 use super::decoration::{self, Phase};
 use super::raster::{BackgroundLayer, SvgChoice};
 use super::shape::{self, Edges, RoundedRect};
@@ -19,13 +20,13 @@ use raikiri_html::{MarginBox, Page, PaintInsets, PaintRect, PlacedRunningElement
 /// artifacts.
 ///
 /// The running elements the boxes show come from `page`; without a page the
-/// boxes draw their text instead, untagged.
+/// boxes draw their text instead, untagged. `page_box` bounds the drawing.
 ///
-/// Returns the running elements drawn, with the border box each is clipped
-/// to, so their links can be placed on the page.
+/// Returns the running elements drawn, with the area each can be seen in, so
+/// their links can be placed on the page.
 pub(super) fn paint<'a>(
     surface: &mut Surface<'_>,
-    page: Option<&Page<'a>>,
+    (page, page_box): (Option<&Page<'a>>, PaintRect),
     margin_boxes: &[MarginBox],
     fonts: &mut FontCache,
     svg: &mut svg::SvgCache,
@@ -40,7 +41,15 @@ pub(super) fn paint<'a>(
         .unwrap_or_default();
     for margin_box in margin_boxes {
         let Some(page) = page else {
-            paint_box(surface, margin_box, None, fonts, svg, raster, choice)?;
+            paint_box(
+                surface,
+                (margin_box, page_box),
+                None,
+                fonts,
+                svg,
+                raster,
+                choice,
+            )?;
             continue;
         };
         let running = page
@@ -48,21 +57,46 @@ pub(super) fn paint<'a>(
             .map_err(|error| Error::Layout(error.to_string()))?;
         let artifact = Target::Artifact(margin_box_artifact(margin_box.slot));
         tags.mark(surface, page, artifact, |surface| {
-            paint_box(surface, margin_box, running, fonts, svg, raster, choice)
+            paint_box(
+                surface,
+                (margin_box, page_box),
+                running,
+                fonts,
+                svg,
+                raster,
+                choice,
+            )
         })?;
         if let Some(running) = running {
-            drawn.push((running, margin_box.rect));
+            drawn.push((running, visible_area(margin_box, page_box)));
         }
     }
     Ok(drawn)
 }
 
-/// The background color and image, the solid borders, then the content
-/// clipped to the border box: the running element the box shows (CSS GCPM 3
-/// §1.2.2), drawn like a page body, or else the box text.
+/// The part of `page_box` where the content of `margin_box` can be seen: all
+/// of it, except on the axes where the box clips its overflow.
+fn visible_area(margin_box: &MarginBox, page_box: PaintRect) -> PaintRect {
+    let mut area = page_box;
+    if let Some(clip) = margin_box.overflow_clip {
+        if clip.clip_x {
+            (area.x, area.width) = (clip.rect.x, clip.rect.width);
+        }
+        if clip.clip_y {
+            (area.y, area.height) = (clip.rect.y, clip.rect.height);
+        }
+    }
+    area
+}
+
+/// The background color and image, the solid borders, then the content: the
+/// running element the box shows (CSS GCPM 3
+/// §1.2.2), drawn like a page body, or else the box text. The content
+/// overflows the box unless its `overflow` says otherwise (CSS Paged Media 3
+/// §4.2).
 fn paint_box(
     surface: &mut Surface<'_>,
-    margin_box: &MarginBox,
+    (margin_box, page_box): (&MarginBox, PaintRect),
     running: Option<PlacedRunningElement<'_>>,
     fonts: &mut FontCache,
     svg: &mut svg::SvgCache,
@@ -71,9 +105,12 @@ fn paint_box(
 ) -> Result<()> {
     let rect = margin_box.rect;
     let outer = RoundedRect::rect(rect.x, rect.y, rect.width, rect.height);
-    let Some(border_box) = outer.path() else {
+    if outer.path().is_none() {
         return Ok(());
-    };
+    }
+    let clip = margin_box
+        .overflow_clip
+        .and_then(|clip| clip_path(clip, page_box));
     let borders = edges(margin_box.border_widths());
     let padding = edges(margin_box.padding);
     let visual_box = |visual: ComputedVisualBox| match visual {
@@ -141,7 +178,9 @@ fn paint_box(
         }
     }
     if let Some(running) = running {
-        surface.push_clip_path(&border_box, &FillRule::NonZero);
+        if let Some(clip) = &clip {
+            surface.push_clip_path(clip, &FillRule::NonZero);
+        }
         surface.push_transform(&Transform::from_translate(
             running.origin.0,
             running.origin.1,
@@ -160,14 +199,18 @@ fn paint_box(
             &running.layout.page().text_runs(),
         );
         surface.pop();
-        surface.pop();
+        if clip.is_some() {
+            surface.pop();
+        }
         return painted;
     }
     let runs = margin_box.text_runs();
     if runs.is_empty() {
         return Ok(());
     }
-    surface.push_clip_path(&border_box, &FillRule::NonZero);
+    if let Some(clip) = &clip {
+        surface.push_clip_path(clip, &FillRule::NonZero);
+    }
     for run in &runs {
         decoration::paint(surface, &run.decorations, Phase::BeforeGlyphs);
     }
@@ -177,7 +220,9 @@ fn paint_box(
     for run in &runs {
         decoration::paint(surface, &run.decorations, Phase::AfterGlyphs);
     }
-    surface.pop();
+    if clip.is_some() {
+        surface.pop();
+    }
     Ok(())
 }
 

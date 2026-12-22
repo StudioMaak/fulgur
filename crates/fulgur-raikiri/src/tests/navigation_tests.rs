@@ -268,17 +268,23 @@ fn links_in_running_elements_are_placed_in_their_margin_box() {
 }
 
 #[test]
-fn links_of_running_elements_outside_their_margin_box_are_dropped() {
-    let (_dir, path) = input(
-        "<style>@page {size:300px 200px; margin:40px; @top-center {content: element(hdr)}} \
-         body {margin:0} .hdr {position: running(hdr)} \
-         .hdr a {display:block; width:20px; height:10px; margin-top:500px}</style>\
-         <div class='hdr'><a href='https://example.com/header'></a></div><p>Body</p>",
-    );
-    let bytes = render(&path, &Config::default()).unwrap();
-    let pdf = lopdf::Document::load_mem(&bytes).unwrap();
-    // The link lies below the margin box, where its content is clipped away.
-    assert!(annotations(&pdf, 1).is_empty());
+fn links_of_running_elements_follow_the_overflow_of_their_margin_box() {
+    let links = |overflow: &str, top: u32| {
+        let (_dir, path) = input(&format!(
+            "<style>@page {{size:300px 200px; margin:40px; \
+               @top-center {{content: element(hdr); vertical-align: top; {overflow}}}}} \
+             body {{margin:0}} .hdr {{position: running(hdr)}} \
+             .hdr a {{display:block; position:relative; top:{top}px; width:20px; height:10px}}\
+             </style><div class='hdr'><a href='https://example.com/header'></a></div><p>Body</p>"
+        ));
+        let bytes = render(&path, &Config::default()).unwrap();
+        annotations(&lopdf::Document::load_mem(&bytes).unwrap(), 1).len()
+    };
+    // Below the 40px margin box: seen unless the box clips it.
+    assert_eq!(links("", 100), 1);
+    assert_eq!(links("overflow: hidden", 100), 0);
+    // Off the page.
+    assert_eq!(links("", 500), 0);
 }
 
 #[test]

@@ -327,8 +327,16 @@ impl<'a> Painter<'a> {
                     canvas::paint_page(surface, tags, raster, page, root.as_ref(), space)?;
             }
             // The margin boxes are drawn before the page body.
-            let running =
-                margin::paint(surface, Some(page), margin_boxes, fonts, svg, raster, tags)?;
+            let page_box = page.geometry().page_box;
+            let running = margin::paint(
+                surface,
+                (Some(page), page_box),
+                margin_boxes,
+                fonts,
+                svg,
+                raster,
+                tags,
+            )?;
             if let Some(alpha) = group {
                 surface.push_opacity(alpha);
                 canvas_owner =
@@ -407,7 +415,7 @@ impl<'a> Painter<'a> {
         draw_page(Surface::new(pdf_page.surface()), |surface| {
             margin::paint(
                 surface,
-                None,
+                (None, page_box),
                 margin_boxes,
                 &mut self.fonts,
                 &mut self.svg,
