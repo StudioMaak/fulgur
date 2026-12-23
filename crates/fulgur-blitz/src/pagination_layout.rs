@@ -83,6 +83,43 @@ pub struct Fragment {
     pub y: crate::units::Px,
     pub width: crate::units::Px,
     pub height: crate::units::Px,
+    /// Which part of the source box this fragment holds. Written by the walk,
+    /// read by the renderer.
+    pub part: BoxPart,
+}
+
+/// Which part of its box a fragment holds. The walk writes it; the renderer
+/// reads it and derives nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxPart {
+    /// The fragment has the box's block-start border and padding.
+    pub start_edge: bool,
+    /// The fragment has the box's block-end border and padding.
+    pub end_edge: bool,
+    /// For a paragraph: the lines this fragment holds.
+    pub lines: Option<LineSlice>,
+}
+
+impl BoxPart {
+    /// The whole box: both edges, no line slice.
+    pub const WHOLE: BoxPart = BoxPart {
+        start_edge: true,
+        end_edge: true,
+        lines: None,
+    };
+}
+
+/// A run of a paragraph's lines held by one fragment.
+///
+/// The first line sits at the top of the fragment's content: below the
+/// box's top border and padding when the fragment has the start edge, at the
+/// fragment's `y` otherwise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineSlice {
+    /// Index of the first line.
+    pub start: u32,
+    /// One past the last line.
+    pub end: u32,
 }
 
 /// Per-source-node geometry: every page on which the node has a placement.
@@ -278,7 +315,40 @@ fn run_pass_inner<'a>(
         // layout is what actually does the pagination work.
         tree.fragment_pagination_root();
     }
-    tree.take_geometry()
+    let mut geometry = tree.take_geometry();
+    mark_broken_edges(&mut geometry);
+    geometry
+}
+
+/// Record, for every box the walk broke across pages, which fragment has its
+/// start edge and which its end edge: the fragment on the first page it
+/// occupies and the one on the last (css-break-3 §5.4, `box-decoration-break:
+/// slice`: "no border and no padding are inserted at a break").
+///
+/// Runs once over the finished table and touches only boxes with more than
+/// one fragment, so a box that fits its page is never visited twice. A box
+/// with two fragments on one page (multicol columns) is left as the walk
+/// wrote it: which column edge is a break is the multicol pass's to say.
+fn mark_broken_edges(geometry: &mut PaginationGeometryTable) {
+    for geom in geometry.values_mut() {
+        if !geom.is_split() {
+            continue;
+        }
+        let one_per_page = geom
+            .fragments
+            .windows(2)
+            .all(|pair| pair[0].page_index < pair[1].page_index);
+        if !one_per_page {
+            continue;
+        }
+        // Pages strictly increase, so the first and last fragment are the
+        // first and last page.
+        let last = geom.fragments.len() - 1;
+        for (i, frag) in geom.fragments.iter_mut().enumerate() {
+            frag.part.start_edge = i == 0;
+            frag.part.end_edge = i == last;
+        }
+    }
 }
 
 impl<'a> PaginationLayoutTree<'a> {
@@ -427,6 +497,31 @@ impl<'a> PaginationLayoutTree<'a> {
         let body_w = body_layout.size.width;
         let body_x = body_layout.location.x;
 
+        // fulgur defect 7: page 0's usable height is short by body's own
+        // offset from the page content top.
+        //
+        // `render_v2` shifts page 0's fragments down by `body_offset_pt.1` —
+        // body's `location.y`, which absorbs the collapsed top margin of the
+        // first in-flow child — and does so on page 0 **only**; continuation
+        // pages are already page-content-area-relative because the walk below
+        // resets `cursor_y` to 0 when it advances. So a body-relative cursor
+        // compared against the full page height over-fills page 0 by exactly
+        // that offset, and its last block overflows the page bottom.
+        //
+        // Measured against WeasyPrint 69 on
+        // `scripts/refdiff/fixtures/break-inside-avoid.html`: body offset 15px,
+        // page 0's content reaching 964px of a 971.35px page, true bottom 979px —
+        // a 5.74pt overflow, and 2 pages where WeasyPrint uses 3.
+        let body_offset_y = body_layout.location.y;
+        let page_h = self.page_height_px;
+        let capacity = move |page: u32| {
+            if page == 0 {
+                (page_h - body_offset_y).max(0.0)
+            } else {
+                page_h
+            }
+        };
+
         // fulgur-s67g Phase 2.3 (counter parity follow-up): record
         // body itself as a fragment on page 0. body's own
         // counter-reset / string-set / bookmark declarations must fire
@@ -453,6 +548,7 @@ impl<'a> PaginationLayoutTree<'a> {
                 y: 0.0_f32.as_px(),
                 width: body_w.as_px(),
                 height: body_layout.size.height.as_px(),
+                part: BoxPart::WHOLE,
             });
 
         // Prefer body's `layout_children` — same rationale as
@@ -476,20 +572,15 @@ impl<'a> PaginationLayoutTree<'a> {
         // `dispatch_fragment` skips the paragraph entirely
         // (fulgur-bq6i: examples/wasm-demo lost label / legend / option
         // text content for this exact reason).
-        let children = self
-            .doc
-            .get_node(body_id)
-            .map(|n| {
-                let layout_borrow = n.layout_children.borrow();
-                if let Some(lc) = layout_borrow.as_deref()
-                    && !lc.is_empty()
-                {
-                    lc.to_vec()
-                } else {
-                    n.children.clone()
-                }
-            })
-            .unwrap_or_default();
+        //
+        // `flow_items` also drops pure-whitespace text nodes (same
+        // convention as multicol_layout's `partition_children_into_segments`)
+        // and out-of-flow children: CSS 2.1 §10.6.4 / §9.6, abs/fixed
+        // children do not contribute to their containing block's
+        // normal-flow height, so the fragmenter must not advance cursors
+        // for them. Separate passes (`append_position_fixed_fragments` and
+        // the abs positioning pipeline in `render`) handle them.
+        let items = flow_items(self.doc, body_id);
 
         let mut page_index: u32 = 0;
         let mut cursor_y: f32 = 0.0;
@@ -503,38 +594,30 @@ impl<'a> PaginationLayoutTree<'a> {
         // in body's normal-flow height (CSS 2.1 §10.6.3) so per-page
         // walks match the recorded fragment tops.
         let mut prev_bottom_y_in_body: f32 = 0.0;
+        // The page a box with a height was last placed on. Body padding
+        // above the first child moves `cursor_y` off 0 without placing
+        // anything, so `cursor_y > 0.0` cannot stand in for this.
+        let mut box_placed_on: Option<u32> = None;
         // fulgur-uebl: tracks the used page-name of the previously
         // placed in-flow sibling (`Some(Some(name))` named, `Some(None)`
         // auto/unnamed, `None` no previous). When the next sibling's
         // used page-name differs, we induce a forced break before it
         // (CSS Page 3 §5.3, "Using Named Pages").
         let mut prev_used_page: Option<Option<String>> = None;
+        // Set by every `break-after: page` advance below, consumed by the
+        // next in-flow child that generates a box. css-break-3 §5.4 keeps
+        // the margins *after* a forced break and truncates the ones before
+        // it, so that child takes its own collapsed block-start margin
+        // instead of the inter-child gap — the gap also carries the
+        // breaking box's `margin-bottom`, which is a margin before the
+        // break. See `retained_margin_after_forced_break`.
+        let mut margin_after_forced_break = false;
 
-        for child_id in children {
+        for item in items {
+            let child_id = item.node;
             let Some(child) = self.doc.get_node(child_id) else {
                 continue;
             };
-            // Skip pure-whitespace text nodes — same convention as
-            // multicol_layout's `partition_children_into_segments`.
-            if crate::blitz_adapter::is_whitespace_only_text_node(child) {
-                continue;
-            }
-            // CSS 2.1 §10.6.4 / §9.6: out-of-flow elements
-            // (`position: absolute` / `position: fixed`) do not
-            // contribute to their containing block's normal-flow
-            // height, so the fragmenter must not advance cursors for
-            // them. Abs/fixed children are handled by separate passes
-            // (`append_position_fixed_fragments` and the abs positioning
-            // pipeline in `render`).
-            {
-                use ::style::properties::longhands::position::computed_value::T as Pos;
-                let is_out_of_flow = child.primary_styles().is_some_and(|s| {
-                    matches!(s.get_box().clone_position(), Pos::Absolute | Pos::Fixed)
-                });
-                if is_out_of_flow {
-                    continue;
-                }
-            }
             // fulgur-s67g Phase 2.2: skip `position: running()` named
             // children from the body cursor. They are removed from
             // body flow and placed into `@page` margin boxes per page;
@@ -564,6 +647,7 @@ impl<'a> PaginationLayoutTree<'a> {
                             y: cursor_y.as_px(),
                             width: 0.0_f32.as_px(),
                             height: 0.0_f32.as_px(),
+                            part: BoxPart::WHOLE,
                         });
                     emitted += 1;
                 }
@@ -650,6 +734,7 @@ impl<'a> PaginationLayoutTree<'a> {
                             y: cursor_y.as_px(),
                             width: child_w.as_px(),
                             height: 0.0_f32.as_px(),
+                            part: BoxPart::WHOLE,
                         });
                     emitted += 1;
                 }
@@ -662,6 +747,7 @@ impl<'a> PaginationLayoutTree<'a> {
                 ) {
                     page_index += 1;
                     cursor_y = 0.0;
+                    margin_after_forced_break = true;
                 }
                 continue;
             }
@@ -672,7 +758,16 @@ impl<'a> PaginationLayoutTree<'a> {
             // Blitz's flow positions. `max(0.0)` guards against negative
             // gaps from sibling overlap (rare with default UA styles).
             let this_top_in_body = layout.location.y;
-            let gap = (this_top_in_body - prev_bottom_y_in_body).max(0.0);
+            // After a forced `break-after`, `gap` is entirely a margin
+            // adjoining that break: partly the breaking box's
+            // `margin-bottom` (truncated by §5.4) and partly this child's
+            // own `margin-top` (preserved). Only the second half survives,
+            // and Taffy reports it directly.
+            let gap = if std::mem::take(&mut margin_after_forced_break) {
+                retained_margin_after_forced_break(&layout)
+            } else {
+                (this_top_in_body - prev_bottom_y_in_body).max(0.0)
+            };
             cursor_y += gap;
 
             // fulgur-k0g0: read break-before / break-after / break-inside
@@ -709,16 +804,22 @@ impl<'a> PaginationLayoutTree<'a> {
                 break_props.break_before,
                 Some(crate::draw_primitives::BreakBefore::Page)
             );
-            let page_filling_break_child = gap > 0.0
-                && child_h >= self.page_height_px * 0.9
-                && gap + child_h <= self.page_height_px + 0.5;
+            //
+            // css-break-3 §5.4: the margins adjoining the break are handled
+            // asymmetrically — the previous sibling's `margin-bottom` is
+            // truncated, this child's own (collapsed-through) `margin-top`
+            // is preserved. `gap` conflates the two, so the retained value
+            // is read from Taffy instead; see
+            // `retained_margin_after_forced_break`.
+            //
+            // A page-name change is a forced break too (CSS Page 3 §5.3, and
+            // it is already "treated identically to an authored
+            // `break-before: page`" above), so it retains the margin on the
+            // same terms — WeasyPrint 69 agrees, moving the new page's first
+            // baseline by the full `margin-top`.
             if (explicit_break_before || page_name_changed) && emitted > 0 && cursor_y > 0.0 {
                 page_index += 1;
-                cursor_y = if explicit_break_before && page_filling_break_child {
-                    gap
-                } else {
-                    0.0
-                };
+                cursor_y = retained_margin_after_forced_break(&layout);
             }
 
             let avoid_inside = matches!(
@@ -749,11 +850,12 @@ impl<'a> PaginationLayoutTree<'a> {
                 // the child" fallback (CSS Fragmentation §4.2, class A
                 // break point) taken when the inline split path can't
                 // honour widow / orphan constraints within the strip.
-                let para_total_h = line_metrics
-                    .last()
-                    .map(|l| l.1 - line_metrics[0].0)
-                    .unwrap_or(child_h);
-                if cursor_y > 0.0 && cursor_y + para_total_h > self.page_height_px {
+                // Measured by the lines and the box's own border and padding,
+                // not by `child_h`: a `height` taller than the lines must not
+                // send a paragraph whose lines fit to the next page.
+                let insets = BlockInsets::of(&layout);
+                let para_total_h = paragraph_fit_height(&line_metrics, insets);
+                if cursor_y > 0.0 && cursor_y + para_total_h > capacity(page_index) {
                     page_index += 1;
                     cursor_y = 0.0;
                 }
@@ -767,11 +869,14 @@ impl<'a> PaginationLayoutTree<'a> {
                     page_index,
                     self.page_height_px,
                     &line_metrics,
+                    insets,
+                    child_h,
                 );
                 page_index = new_page_index;
                 cursor_y = new_cursor_y;
                 emitted += frag_count;
                 prev_bottom_y_in_body = this_top_in_body + child_h;
+                box_placed_on = Some(page_index);
                 if !is_float {
                     prev_used_page = Some(used_end.clone());
                 }
@@ -781,6 +886,7 @@ impl<'a> PaginationLayoutTree<'a> {
                 ) {
                     page_index += 1;
                     cursor_y = 0.0;
+                    margin_after_forced_break = true;
                 }
                 continue;
             }
@@ -863,25 +969,54 @@ impl<'a> PaginationLayoutTree<'a> {
                             .is_some_and(crate::blitz_adapter::has_column_span_all)
                     })
                 });
-            let available_strip = (self.page_height_px - cursor_y).max(0.0);
             let avoid_fits_whole_page = avoid_inside && child_h <= self.page_height_px + 1.0;
-            let needs_recursion = has_splittable_children
-                && (!is_multicol || multicol_has_span_all)
+            // These two walk the whole subtree and do not depend on where
+            // the child sits, so they are asked once.
+            let may_recurse = has_splittable_children && (!is_multicol || multicol_has_span_all);
+            let breaks_below = may_recurse
                 && (has_forced_break_below(self.doc, child_id, self.column_styles, 0)
                     || has_page_name_change_below(
                         self.doc,
                         child_id,
                         self.used_page_names.as_ref(),
                         0,
-                    )
-                    || (!avoid_fits_whole_page
-                        && would_split_block_subtree(
-                            self.doc,
-                            child_id,
-                            available_strip,
-                            self.page_height_px,
-                            0,
-                        )));
+                    ));
+            let needs_recursion_at = |page_index: u32, cursor_y: f32| {
+                let available_strip = (capacity(page_index) - cursor_y).max(0.0);
+                may_recurse
+                    && (breaks_below
+                        || (!avoid_fits_whole_page
+                            && would_split_block_subtree(
+                                self.doc,
+                                child_id,
+                                available_strip,
+                                self.page_height_px,
+                                0,
+                            )))
+            };
+            let mut needs_recursion = needs_recursion_at(page_index, cursor_y);
+            // Entering the child in place puts its leading content on this
+            // page. When that does not fit and a box is already above it,
+            // the break goes before the child (class A): there is no break
+            // point between a container's top and its first child. See
+            // `leading_unbreakable_extent`.
+            //
+            // A multicol container only gets here with a `column-span: all`
+            // child, and then it is fragmented around its spanners, which
+            // `leading_unbreakable_extent` does not model: left as it was.
+            // The extent never exceeds the child's height, so a child that
+            // fits whole needs no measuring.
+            if needs_recursion
+                && !is_multicol
+                && box_placed_on == Some(page_index)
+                && cursor_y + child_h > capacity(page_index)
+                && cursor_y + leading_unbreakable_extent(self.doc, self.column_styles, child_id, 0)
+                    > capacity(page_index)
+            {
+                page_index += 1;
+                cursor_y = 0.0;
+                needs_recursion = needs_recursion_at(page_index, cursor_y);
+            }
             if needs_recursion {
                 let child_x_in_body = body_x + layout.location.x;
                 let (new_page, new_cursor) = fragment_block_subtree(
@@ -903,6 +1038,7 @@ impl<'a> PaginationLayoutTree<'a> {
                 cursor_y = new_cursor;
                 emitted += 1;
                 prev_bottom_y_in_body = this_top_in_body + child_h;
+                box_placed_on = Some(page_index);
                 if !is_float {
                     prev_used_page = Some(used_end.clone());
                 }
@@ -912,6 +1048,7 @@ impl<'a> PaginationLayoutTree<'a> {
                 ) {
                     page_index += 1;
                     cursor_y = 0.0;
+                    margin_after_forced_break = true;
                 }
                 continue;
             }
@@ -922,7 +1059,7 @@ impl<'a> PaginationLayoutTree<'a> {
             // `avoid_inside` above (it just suppresses the inline
             // split branch; remaining-strip overflow handling is
             // identical).
-            if cursor_y > 0.0 && cursor_y + child_h > self.page_height_px {
+            if cursor_y > 0.0 && cursor_y + child_h > capacity(page_index) {
                 page_index += 1;
                 cursor_y = 0.0;
             }
@@ -977,7 +1114,7 @@ impl<'a> PaginationLayoutTree<'a> {
                 .primary_styles()
                 .is_some_and(|s| !s.get_box().transform.0.is_empty());
             if !has_transform && child_h > self.page_height_px + 1.0 {
-                let first_slice_h = (self.page_height_px - cursor_y).min(child_h);
+                let first_slice_h = (capacity(page_index) - cursor_y).min(child_h);
                 self.geometry
                     .entry(child_id)
                     .or_default()
@@ -988,6 +1125,7 @@ impl<'a> PaginationLayoutTree<'a> {
                         y: cursor_y.as_px(),
                         width: child_w.as_px(),
                         height: first_slice_h.as_px(),
+                        part: BoxPart::WHOLE,
                     });
                 record_subtree_descendants(
                     &mut self.geometry,
@@ -1067,6 +1205,7 @@ impl<'a> PaginationLayoutTree<'a> {
                                 y: 0.0_f32.as_px(),
                                 width: child_w.as_px(),
                                 height: last_slice_h.as_px(),
+                                part: BoxPart::WHOLE,
                             });
                         remaining -= last_slice_h;
                     }
@@ -1086,6 +1225,9 @@ impl<'a> PaginationLayoutTree<'a> {
                 }
                 emitted += 1;
                 prev_bottom_y_in_body = this_top_in_body + child_h;
+                // The collapse path above already stepped onto a page it
+                // placed nothing on.
+                box_placed_on = (!collapse_childless).then_some(page_index);
                 if !is_float {
                     prev_used_page = Some(used_end.clone());
                 }
@@ -1095,6 +1237,7 @@ impl<'a> PaginationLayoutTree<'a> {
                 ) {
                     page_index += 1;
                     cursor_y = 0.0;
+                    margin_after_forced_break = true;
                 }
                 continue;
             }
@@ -1105,6 +1248,7 @@ impl<'a> PaginationLayoutTree<'a> {
                 y: cursor_y.as_px(),
                 width: child_w.as_px(),
                 height: child_h.as_px(),
+                part: BoxPart::WHOLE,
             };
             self.geometry
                 .entry(child_id)
@@ -1138,6 +1282,7 @@ impl<'a> PaginationLayoutTree<'a> {
             cursor_y += child_h;
             emitted += 1;
             prev_bottom_y_in_body = this_top_in_body + child_h;
+            box_placed_on = Some(page_index);
             if !is_float {
                 prev_used_page = Some(used_end.clone());
             }
@@ -1154,6 +1299,7 @@ impl<'a> PaginationLayoutTree<'a> {
             ) {
                 page_index += 1;
                 cursor_y = 0.0;
+                margin_after_forced_break = true;
             }
         }
 
@@ -1233,8 +1379,10 @@ fn subtree_has_rendered_content(doc: &BaseDocument, parent_id: usize, depth: usi
 /// computed by adding the descendant's `final_layout.location` to
 /// the parent's frame.
 ///
-/// Skips zero-size descendants and bails at
-/// [`crate::MAX_DOM_DEPTH`] to keep recursion bounded against
+/// Zero-area element descendants get a zero-size fragment, like the
+/// walkers' zero-height branch, so markers on them (running elements,
+/// `string-set`, counters, bookmarks, anchors) reach the per-page walks.
+/// Bails at [`crate::MAX_DOM_DEPTH`] to keep recursion bounded against
 /// adversarial input.
 ///
 /// Mid-element split inside a body child (a deeply nested element
@@ -1288,21 +1436,52 @@ fn record_subtree_descendants(
         let layout = child.final_layout;
         let h = layout.size.height;
         let w = layout.size.width;
-        // Phase 4 PR 5: zero-size containers (`<tbody>`, `<tr>`,
-        // anonymous boxes) carry no paint payload but DO host visible
-        // descendants (e.g. table cells) that v2 needs in geometry.
-        // Skipping them entirely leaves cells out of `geometry`; the
-        // dispatcher then never finds the cell node_ids and v2 emits
-        // a blank table. Recurse without recording when h/w are
-        // both zero so the descendant cells still register.
+        // Zero-area nodes: `display: none` (which includes running
+        // elements after GCPM rewrites them), empty inline elements, and
+        // zero-size containers (`<tbody>`, `<tr>`, anonymous boxes).
+        //
+        // An element still gets a zero-size fragment, as the walkers'
+        // zero-height branch gives it: without one, a running element or
+        // `string-set` nested in a container that fits its page never
+        // reaches `collect_running_element_states` /
+        // `collect_string_set_states`, and silently drops out of the
+        // margin boxes.
+        //
+        // Phase 4 PR 5: zero-size containers carry no paint payload but
+        // DO host visible descendants (e.g. table cells) that v2 needs
+        // in geometry, so recurse into them. A `display: none` subtree
+        // generates no boxes, so it is not entered — the walkers'
+        // zero-height branch does not enter it either.
         if h <= 0.0 && w <= 0.0 {
+            let child_x = parent_x_in_body + layout.location.x;
+            let child_y = parent_page_y + layout.location.y;
+            if child.element_data().is_some() {
+                geometry
+                    .entry(child_id)
+                    .or_default()
+                    .fragments
+                    .push(Fragment {
+                        page_index,
+                        x: child_x.as_px(),
+                        y: child_y.as_px(),
+                        width: 0.0_f32.as_px(),
+                        height: 0.0_f32.as_px(),
+                        part: BoxPart::WHOLE,
+                    });
+            }
+            if child
+                .primary_styles()
+                .is_some_and(|s| s.clone_display().is_none())
+            {
+                continue;
+            }
             record_subtree_descendants(
                 geometry,
                 doc,
                 child_id,
                 page_index,
-                parent_page_y + layout.location.y,
-                parent_x_in_body + layout.location.x,
+                child_y,
+                child_x,
                 depth + 1,
             );
             continue;
@@ -1319,6 +1498,7 @@ fn record_subtree_descendants(
                 y: child_y.as_px(),
                 width: w.as_px(),
                 height: h.as_px(),
+                part: BoxPart::WHOLE,
             });
         record_subtree_descendants(
             geometry,
@@ -1330,6 +1510,191 @@ fn record_subtree_descendants(
             depth + 1,
         );
     }
+}
+
+/// Whether a [`FlowItem`] generates a box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowKind {
+    /// Generates a box (possibly zero-height).
+    Box,
+    /// `display: none` per its primary styles: no box, but it may still
+    /// need recording. GCPM rewrites `position: running()` to
+    /// `display: none`, so running elements normally land here too.
+    Marker,
+}
+
+/// One child of a container as the pagination walkers see it.
+///
+/// Built by [`flow_items`] / [`flow_items_of`], which drop missing nodes,
+/// whitespace-only text and `position: absolute | fixed` children once,
+/// for every walker. Everything else (non-element text, floats,
+/// orthogonal flows, zero-height and non-finite heights) is kept, so each
+/// walker still applies its own rules on top.
+#[derive(Clone, Copy, Debug)]
+struct FlowItem {
+    node: usize,
+    kind: FlowKind,
+    /// Taffy `final_layout.location.y`, parent-relative CSS px.
+    top: f32,
+    /// Taffy `final_layout.size.height`, raw: may be zero or non-finite.
+    height: f32,
+}
+
+/// The children a walker iterates for `parent`: `layout_children` when
+/// non-empty (it holds the anonymous block wrappers Stylo synthesizes
+/// around inline-level siblings, CSS 2.1 §9.2.1.1), else DOM `children`.
+fn flow_child_ids(parent: &blitz_dom::Node) -> Vec<usize> {
+    let layout_children = parent.layout_children.borrow();
+    layout_children
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .map(Vec::from)
+        .unwrap_or_else(|| parent.children.clone())
+}
+
+/// [`FlowItem`]s for `parent`'s [`flow_child_ids`]. Empty when `parent`
+/// is missing.
+fn flow_items(doc: &BaseDocument, parent_id: usize) -> Vec<FlowItem> {
+    doc.get_node(parent_id)
+        .map(|p| flow_items_of(doc, &flow_child_ids(p)))
+        .unwrap_or_default()
+}
+
+/// [`FlowItem`]s for an explicit child list, in order.
+fn flow_items_of(doc: &BaseDocument, child_ids: &[usize]) -> Vec<FlowItem> {
+    use ::style::properties::longhands::position::computed_value::T as Pos;
+    child_ids
+        .iter()
+        .filter_map(|&id| {
+            let child = doc.get_node(id)?;
+            if crate::blitz_adapter::is_whitespace_only_text_node(child) {
+                return None;
+            }
+            // CSS 2.1 §10.6.4: out-of-flow children do not contribute to
+            // their containing block's normal-flow height. Separate passes
+            // (`append_position_fixed_fragments`, the abs pipeline) own them.
+            let styles = child.primary_styles();
+            if styles
+                .as_ref()
+                .is_some_and(|s| matches!(s.get_box().clone_position(), Pos::Absolute | Pos::Fixed))
+            {
+                return None;
+            }
+            let kind = if styles.is_some_and(|s| s.clone_display().is_none()) {
+                FlowKind::Marker
+            } else {
+                FlowKind::Box
+            };
+            Some(FlowItem {
+                node: id,
+                kind,
+                top: child.final_layout.location.y,
+                height: child.final_layout.size.height,
+            })
+        })
+        .collect()
+}
+
+/// Two flex / grid items are in the same row when one starts more than
+/// this far above the other's bottom edge, in CSS px.
+const ROW_TOLERANCE_PX: f32 = 0.5;
+
+/// fulgur-2m6w: a non-finite Taffy height (`+inf` / `NaN`) counts as zero.
+fn finite_or_zero(height: f32) -> f32 {
+    if height.is_finite() { height } else { 0.0 }
+}
+
+/// CSS 3 Fragmentation default for `orphans`.
+const ORPHANS_MIN: usize = 2;
+/// CSS 3 Fragmentation default for `widows`.
+const WIDOWS_MIN: usize = 2;
+
+/// How far below `node_id`'s top edge its first unbreakable content
+/// reaches, in CSS px.
+///
+/// css-break-3 §3.1 allows a break between sibling boxes (class A) and
+/// between line boxes (class B), but not between a container's top edge
+/// and its first child: padding and border are not a class C gap. So when
+/// a box's leading content does not fit the rest of the page, the break
+/// goes before the nearest ancestor that has a sibling above it, and that
+/// ancestor moves whole, padding included. The walker that sees that
+/// sibling asks this before entering the box in place.
+///
+/// - An inline root: the bottom of the last line that must stay before a
+///   break (its first line, or `orphans` lines of a longer paragraph).
+/// - A container: the furthest any box of its first row reaches, each
+///   measured the same way. The first row is the topmost box plus every
+///   box that starts beside it: one box in block flow, the parallel cells
+///   of a flex / grid / table row.
+/// - Anything that cannot be broken (`break-inside: avoid`, a transform,
+///   a multicol container, a replaced element): its full height.
+/// - A box with no in-flow content: 0. Both references slice such a box
+///   anywhere. The walkers do not yet (they overflow or move it whole,
+///   the "leaf block" rows in `break_matrix.rs`), but it is not a reason
+///   to move its container.
+fn leading_unbreakable_extent(
+    doc: &BaseDocument,
+    column_styles: Option<&crate::column_css::ColumnStyleTable>,
+    node_id: usize,
+    depth: usize,
+) -> f32 {
+    let Some(node) = doc.get_node(node_id) else {
+        return 0.0;
+    };
+    let layout = node.final_layout;
+    let height = finite_or_zero(layout.size.height).max(0.0);
+    if depth >= crate::MAX_DOM_DEPTH {
+        return height;
+    }
+    let avoid_inside = column_styles
+        .and_then(|t| t.get(&node_id))
+        .is_some_and(|p| {
+            matches!(
+                p.break_inside,
+                Some(crate::draw_primitives::BreakInside::Avoid)
+            )
+        });
+    let has_transform = node
+        .primary_styles()
+        .is_some_and(|s| !s.get_box().transform.0.is_empty());
+    if avoid_inside || has_transform || crate::blitz_adapter::is_multicol_container(node) {
+        return height;
+    }
+    let lines = collect_inline_line_metrics(node);
+    if !lines.is_empty() {
+        // `fragment_inline_root` keeps `ORPHANS_MIN` lines before a break
+        // and `WIDOWS_MIN` after it, and does not split a paragraph too
+        // short for both.
+        let orphans = ORPHANS_MIN.max(1);
+        let leading = if lines.len() == 1 {
+            lines[0].1
+        } else if lines.len() < orphans + WIDOWS_MIN {
+            return height;
+        } else {
+            lines[orphans - 1].1
+        };
+        return (layout.padding.top + layout.border.top + leading).clamp(0.0, height);
+    }
+    // The first row is picked by geometry, not DOM order: `column-reverse`
+    // and explicitly placed grid items put a later child at the top.
+    let mut boxes = flow_items(doc, node_id);
+    boxes.retain(|item| item.kind == FlowKind::Box && item.height.is_finite() && item.height > 0.0);
+    let Some(first) = boxes.iter().min_by(|a, b| a.top.total_cmp(&b.top)) else {
+        // Nothing in flow with a height. A replaced element or a bare text
+        // run is whole; an empty box with a height has nothing unbreakable.
+        return if crate::blitz_adapter::is_replaced_element(node) || node.element_data().is_none() {
+            height
+        } else {
+            0.0
+        };
+    };
+    let first_row_bottom = first.top + first.height - ROW_TOLERANCE_PX;
+    boxes
+        .iter()
+        .filter(|item| item.top < first_row_bottom)
+        .map(|item| item.top + leading_unbreakable_extent(doc, column_styles, item.node, depth + 1))
+        .fold(0.0_f32, f32::max)
+        .clamp(0.0, height)
 }
 
 /// fulgur-7hf5 (Phase 3.1.5c): pre-flight check for the recursion
@@ -1358,48 +1723,21 @@ fn would_split_block_subtree(
     if depth >= crate::MAX_DOM_DEPTH {
         return false;
     }
-    let Some(parent) = doc.get_node(parent_id) else {
-        return false;
-    };
     let mut cursor: f32 = 0.0;
     let mut prev_bottom: f32 = 0.0;
-    // fulgur-yb27: walk `layout_children` so anonymous block wrappers
-    // Stylo synthesizes around inline-level siblings (CSS 2.1
-    // §9.2.1.1) participate in the cumulative-overflow simulation.
-    // Mirrors the `fragment_block_subtree` walker switch above —
-    // without this, a block whose tail anon block wrapper would
-    // overflow is missed by the preflight, the recursion gate
-    // returns false, and the parent falls back to a single
-    // oversize fragment.
-    let layout_children_borrow = parent.layout_children.borrow();
-    let walk_children: Vec<usize> = layout_children_borrow
-        .as_deref()
-        .filter(|v| !v.is_empty())
-        .map(|v| v.to_vec())
-        .unwrap_or_else(|| parent.children.clone());
-    drop(layout_children_borrow);
-    for &child_id in &walk_children {
-        let Some(child) = doc.get_node(child_id) else {
-            continue;
-        };
-        if crate::blitz_adapter::is_whitespace_only_text_node(child) {
-            continue;
-        }
-        {
-            use ::style::properties::longhands::position::computed_value::T as Pos;
-            let is_oof = child.primary_styles().is_some_and(|s| {
-                matches!(s.get_box().clone_position(), Pos::Absolute | Pos::Fixed)
-            });
-            if is_oof {
-                continue;
-            }
-        }
-        let layout = child.final_layout;
-        let h = layout.size.height;
+    // fulgur-yb27: walk `layout_children` (via `flow_items`) so anonymous
+    // block wrappers Stylo synthesizes around inline-level siblings (CSS
+    // 2.1 §9.2.1.1) participate in the cumulative-overflow simulation.
+    // Mirrors the `fragment_block_subtree` walker — without this, a block
+    // whose tail anon block wrapper would overflow is missed by the
+    // preflight, the recursion gate returns false, and the parent falls
+    // back to a single oversize fragment.
+    for item in flow_items(doc, parent_id) {
+        let h = item.height;
         if h <= 0.0 {
             continue;
         }
-        let this_top = layout.location.y;
+        let this_top = item.top;
         let gap = (this_top - prev_bottom).max(0.0);
         cursor += gap;
         if cursor + h > available_h {
@@ -1416,6 +1754,44 @@ fn would_split_block_subtree(
     false
 }
 
+/// The block-start margin css-break-3 §5.4 **preserves** across a forced
+/// break, in CSS px.
+///
+/// > When an unforced break occurs before or after a block-level box, any
+/// > margins adjoining the break are truncated to zero. When a forced break
+/// > occurs there, adjoining margins *before* the break are truncated, but
+/// > margins *after* the break are preserved.
+///
+/// Taffy's `Layout::margin.top` is exactly the "after" half. `compute::block`
+/// stores `top_margin_set.resolve()` there — the box's own `margin-top`
+/// collapsed with whatever collapsed up out of its first in-flow children —
+/// and *not* the previous sibling's `margin-bottom`, which the parent applies
+/// separately from its own `active_collapsible_margin_set` when placing the
+/// box. That distinction is the whole point: the inter-child gap the
+/// fragmenter tracks conflates the two, so retaining the gap would also
+/// retain a preceding `margin-bottom`, which §5.4 truncates. WeasyPrint 69
+/// confirms both halves — see `paperworx-repros/README.md` item 11 and
+/// `crates/fulgur/tests/forced_break_margin.rs`, whose control pins the
+/// `margin-bottom` case.
+///
+/// Only *forced* breaks reach this. A box relocated to the next page by
+/// overflow or by `break-inside: avoid` takes an unforced break (§4.3: a
+/// forced break is one indicated by a forced value of `break-before` /
+/// `break-after`), and those paths keep resetting the cursor to zero.
+///
+/// A negative collapsed margin is clamped away: honouring it would place the
+/// fragment above the fragmentainer's content top, which nothing downstream
+/// models. Non-finite values are treated as zero, matching the `child_h`
+/// guard in `fragment_pagination_root` (fulgur-2m6w).
+fn retained_margin_after_forced_break(layout: &taffy::Layout) -> f32 {
+    let margin_top = layout.margin.top;
+    if margin_top.is_finite() {
+        margin_top.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 /// fulgur-a36m (Phase 3.1.5b): true if any descendant of `node_id`
 /// declares `break-before: page` or `break-after: page` in
 /// `column_styles`. Walks the entire DOM subtree, bails at
@@ -1429,7 +1805,7 @@ fn would_split_block_subtree(
 /// True when the header band can be recorded once and cloned onto every
 /// continuation page.
 ///
-/// [`record_header_template`] snapshots the band's coordinates directly rather
+/// [`record_band_template`] snapshots the band's coordinates directly rather
 /// than running it through the fragmenter, so a forced break or a page-name
 /// change inside a header cell has nothing to act on and is silently dropped
 /// (fulgur-naj7.7: `break-after: page` on a `<div>` inside a `<th>` rendered
@@ -1560,16 +1936,16 @@ fn has_page_name_change_below(
     // into each item — only the direct-children comparison is gated.
     let suppress_direct_compare = crate::blitz_adapter::is_flex_or_grid_container_node(node);
     let mut prev_used: Option<Option<String>> = None;
-    for &child_id in &node.children {
+    // DOM `children`, not `layout_children`: anonymous block wrappers have
+    // no used page-name entry, so walking them would change the result.
+    // `flow_items_of` drops whitespace-only text and out-of-flow children —
+    // the same filters as the fragmenter loop, so the predicate matches
+    // what `fragment_block_subtree` would compare.
+    for item in flow_items_of(doc, &node.children) {
+        let child_id = item.node;
         let Some(child) = doc.get_node(child_id) else {
             continue;
         };
-        // Skip whitespace-only text and out-of-flow children — same
-        // filters as the fragmenter loop, so the predicate matches
-        // exactly what `fragment_block_subtree` would compare.
-        if crate::blitz_adapter::is_whitespace_only_text_node(child) {
-            continue;
-        }
         if child.element_data().is_none() {
             continue;
         }
@@ -1578,15 +1954,6 @@ fn has_page_name_change_below(
         // subtree — no comparison, no recursion.
         if crate::blitz_adapter::is_orthogonal_to_parent(node, child) {
             continue;
-        }
-        {
-            use ::style::properties::longhands::position::computed_value::T as Pos;
-            let is_out_of_flow = child.primary_styles().is_some_and(|s| {
-                matches!(s.get_box().clone_position(), Pos::Absolute | Pos::Fixed)
-            });
-            if is_out_of_flow {
-                continue;
-            }
         }
         // Floats are out of normal flow (CSS 2.1 §9.5) — match
         // `fragment_pagination_root` / `fragment_block_subtree` which
@@ -1706,29 +2073,126 @@ struct RowState {
     start_page: u32,
     start_cursor_y: f32,
     start_page_start_y: f32,
-    start_page_taffy_origin: f32,
+    start_prev: PrevBox,
+    start_box_placed_on: Option<u32>,
+    start_at_page_top: bool,
+    start_margin_after_forced_break: bool,
     start_initial_page_occupied: bool,
     started_on_occupied_strip: bool,
     max_end_page: u32,
     max_end_cursor_y: f32,
-    /// Taffy `location.y` of the first cell in this row (reserved for future use).
-    _row_top: f32,
-    /// Max `location.y + height` seen across cells in this row.
+    /// Max Taffy `location.y + height` across the row's cells so far: the
+    /// row's own bottom edge.
     row_bottom: f32,
+    /// The furthest any cell's *box* reached: the page-side counterpart of
+    /// `row_bottom`. Not `max_end_cursor_y`, which also follows content
+    /// that overflows its cell (a spanning cell taller than its rows).
+    box_end_page: u32,
+    box_end: f32,
+    /// Set when the row ends at a zero-height box, which is placed without
+    /// moving `max_end_cursor_y`: the next row follows that box.
+    end_zero_box: Option<PrevBox>,
+    /// This row's index in [`flow_rows`].
+    row: usize,
     /// Pages for which a parent fragment has already been emitted this row,
     /// to avoid duplicate entries when multiple cells cross the same boundary.
     emitted_parent_pages: BTreeSet<u32>,
     /// True when at least one cell in this row has crossed a page boundary via
     /// recursion. Only in this case do subsequent same-row cells need the full
-    /// state-restore (co-split); non-recursion page advances are already handled
-    /// by the existing `origin_pending_same_row` mechanism.
+    /// state-restore (co-split); after a non-recursion page advance the later
+    /// cells simply continue from the cell that moved.
     crossed_by_recursion: bool,
+}
+
+impl RowState {
+    /// Records where a cell ended, once it is placed: `cursor_y` is the
+    /// lowest point its content reached, `prev` its box.
+    fn note_end(&mut self, page_index: u32, cursor_y: f32, prev: PrevBox) {
+        if page_index > self.max_end_page
+            || (page_index == self.max_end_page && cursor_y > self.max_end_cursor_y)
+        {
+            self.max_end_page = page_index;
+            self.max_end_cursor_y = cursor_y;
+        }
+        if page_index > self.box_end_page
+            || (page_index == self.box_end_page && prev.end > self.box_end)
+        {
+            self.box_end_page = page_index;
+            self.box_end = prev.end;
+            self.end_zero_box = None;
+        }
+    }
+}
+
+/// The box a walker placed last, in both coordinate systems: `bottom` is
+/// its Taffy parent-relative bottom edge, `end` the page-local y where it
+/// ended on the current page. The next box goes at [`PrevBox::place`], so
+/// the inter-box gap (collapsed margins, flex/grid gaps, the parent's
+/// padding before its first child) comes from Taffy and the position from
+/// what was actually placed. Same model as `fragment_pagination_root`'s
+/// `cursor_y + gap`.
+#[derive(Clone, Copy, Debug)]
+struct PrevBox {
+    bottom: f32,
+    end: f32,
+    /// The box crossed a page, so `end` is where it ended on a later page
+    /// than it started on.
+    split: bool,
+}
+
+impl PrevBox {
+    /// Page-local y for a box whose Taffy parent-relative top is `top`.
+    /// The gap may be negative (overlapping siblings, a later cell of the
+    /// same flex/grid row), which places the box back up beside or over
+    /// the previous one, exactly as Taffy laid it out.
+    ///
+    /// After a `split` box a negative gap is clamped to zero. The reference
+    /// position is back up on the page the split box started on (Chrome
+    /// 157), which this walker cannot reach; without the clamp the box
+    /// would land above the top of the current page and be lost.
+    fn place(self, top: f32) -> f32 {
+        let gap = top - self.bottom;
+        self.end + if self.split { gap.max(0.0) } else { gap }
+    }
+}
+
+/// The flex/grid row of each item in `items`: `None` for a
+/// [`FlowKind::Marker`], which has no box and so sits in no row. A box
+/// opens a new row when its top is at or below the lowest bottom seen in
+/// the current row (0.5px tolerance).
+fn flow_rows(items: &[FlowItem]) -> Vec<Option<usize>> {
+    let mut row = 0usize;
+    let mut row_bottom: Option<f32> = None;
+    items
+        .iter()
+        .map(|item| {
+            if item.kind == FlowKind::Marker {
+                return None;
+            }
+            let h = finite_or_zero(item.height);
+            match row_bottom {
+                Some(bottom) if item.top < bottom - ROW_TOLERANCE_PX => {
+                    row_bottom = Some(bottom.max(item.top + h));
+                }
+                Some(_) => {
+                    row += 1;
+                    row_bottom = Some(item.top + h);
+                }
+                None => row_bottom = Some(item.top + h),
+            }
+            Some(row)
+        })
+        .collect()
 }
 
 #[derive(Debug)]
 struct RepeatingTableHeader {
     table_id: usize,
     header_cell_ids: Vec<usize>,
+    /// StudioMaak fork: cells of the first `table-footer-group`, repeated at
+    /// the bottom of every page the table spans. Empty when the table has no
+    /// footer, or has one the fragmenter declines to repeat.
+    footer_cell_ids: Vec<usize>,
     body_cell_ids: Vec<usize>,
     body_origin_px: f32,
     band_height_px: f32,
@@ -1736,15 +2200,38 @@ struct RepeatingTableHeader {
     /// alone fitting is not enough to start the table on a page — if not even
     /// this clears the band, the page carries only a repeated header.
     first_body_lead_px: f32,
+    /// StudioMaak fork: height of the footer band, reserved at the bottom of
+    /// every page the table spans. `0.0` when nothing repeats there.
+    footer_band_height_px: f32,
+    /// StudioMaak fork: Taffy top of the footer band, so its template can be
+    /// recorded band-relative and then placed at any y on any page.
+    footer_top_px: f32,
 }
 
+/// Which repeating band the walk is currently inside.
+///
+/// StudioMaak fork: upstream tracks a single `in_header: bool` here, since it
+/// repeats `<thead>` only. `<tfoot>` repetition is the mirror of the header's
+/// — a header offsets where each page's strip *starts*, a footer shrinks where
+/// it *ends* — so the same walk collects both bands and everything else stays
+/// body.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableBand {
+    Body,
+    Head,
+    Foot,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_repeating_table_cells(
     doc: &BaseDocument,
     node_id: usize,
-    in_header: bool,
+    band: TableBand,
     depth: usize,
     header_claimed: &mut bool,
+    footer_claimed: &mut bool,
     header_cell_ids: &mut Vec<usize>,
+    footer_cell_ids: &mut Vec<usize>,
     body_cell_ids: &mut Vec<usize>,
 ) {
     if depth >= crate::MAX_DOM_DEPTH {
@@ -1756,7 +2243,7 @@ fn collect_repeating_table_cells(
     let Some(display) = node.primary_styles().map(|s| s.clone_display().inside()) else {
         return;
     };
-    let next_in_header = match display {
+    let next_band = match display {
         // css-tables-3: "If a table owns multiple `display: table-header-group`
         // boxes, only the first is treated as a header; the others are treated
         // as if they had `display: table-row-group`."
@@ -1767,22 +2254,30 @@ fn collect_repeating_table_cells(
         // (fulgur-naj7.5). Children are visited in document order, so the first
         // group to reach this arm is the one the spec designates.
         DisplayInside::TableHeaderGroup => {
-            if *header_claimed {
-                false
+            if band != TableBand::Body || *header_claimed {
+                band
             } else {
                 *header_claimed = true;
-                true
+                TableBand::Head
             }
         }
-        DisplayInside::TableRowGroup
-        | DisplayInside::TableFooterGroup
-        | DisplayInside::TableRow
-        | DisplayInside::Contents => in_header,
-        DisplayInside::TableCell => {
-            if in_header {
-                header_cell_ids.push(node_id);
+        // The footer mirrors the header exactly, including the css-tables-3
+        // "only the first group counts" rule: a second `table-footer-group`
+        // is treated as an ordinary row group rather than extending the band.
+        DisplayInside::TableFooterGroup => {
+            if band != TableBand::Body || *footer_claimed {
+                band
             } else {
-                body_cell_ids.push(node_id);
+                *footer_claimed = true;
+                TableBand::Foot
+            }
+        }
+        DisplayInside::TableRowGroup | DisplayInside::TableRow | DisplayInside::Contents => band,
+        DisplayInside::TableCell => {
+            match band {
+                TableBand::Head => header_cell_ids.push(node_id),
+                TableBand::Foot => footer_cell_ids.push(node_id),
+                TableBand::Body => body_cell_ids.push(node_id),
             }
             return;
         }
@@ -1793,10 +2288,12 @@ fn collect_repeating_table_cells(
         collect_repeating_table_cells(
             doc,
             child_id,
-            next_in_header,
+            next_band,
             depth + 1,
             header_claimed,
+            footer_claimed,
             header_cell_ids,
+            footer_cell_ids,
             body_cell_ids,
         );
     }
@@ -1817,36 +2314,49 @@ fn repeating_table_header(
     }
 
     let mut header_cell_ids = Vec::new();
+    let mut footer_cell_ids: Vec<usize> = Vec::new();
     let mut body_cell_ids = Vec::new();
     // Threaded across siblings so only the first `table-header-group` in
     // document order becomes the header — see `collect_repeating_table_cells`.
     let mut header_claimed = false;
+    let mut footer_claimed = false;
     for &child_id in &table.children {
         collect_repeating_table_cells(
             doc,
             child_id,
-            false,
+            TableBand::Body,
             child_depth,
             &mut header_claimed,
+            &mut footer_claimed,
             &mut header_cell_ids,
+            &mut footer_cell_ids,
             &mut body_cell_ids,
         );
     }
-    if header_cell_ids.is_empty() || body_cell_ids.is_empty() {
+    // StudioMaak fork: a table with only a `<tfoot>` repeats too, so the
+    // header alone no longer gates the whole coordinator.
+    if (header_cell_ids.is_empty() && footer_cell_ids.is_empty()) || body_cell_ids.is_empty() {
         return None;
     }
 
-    let header_top_px = header_cell_ids
-        .iter()
-        .filter_map(|&id| doc.get_node(id).map(|n| n.final_layout.location.y))
-        .reduce(f32::min)?;
-    let header_bottom_px = header_cell_ids
-        .iter()
-        .filter_map(|&id| {
-            doc.get_node(id)
-                .map(|n| n.final_layout.location.y + n.final_layout.size.height)
-        })
-        .reduce(f32::max)?;
+    // StudioMaak fork: `(0.0, 0.0)` for a footer-only table, so the header
+    // band contributes nothing and every guard below reads as "no header".
+    let (header_top_px, header_bottom_px) = if header_cell_ids.is_empty() {
+        (0.0, 0.0)
+    } else {
+        let top = header_cell_ids
+            .iter()
+            .filter_map(|&id| doc.get_node(id).map(|n| n.final_layout.location.y))
+            .reduce(f32::min)?;
+        let bottom = header_cell_ids
+            .iter()
+            .filter_map(|&id| {
+                doc.get_node(id)
+                    .map(|n| n.final_layout.location.y + n.final_layout.size.height)
+            })
+            .reduce(f32::max)?;
+        (top, bottom)
+    };
     let body_origin_px = body_cell_ids
         .iter()
         .filter_map(|&id| doc.get_node(id).map(|n| n.final_layout.location.y))
@@ -1874,8 +2384,54 @@ fn repeating_table_header(
         return None;
     }
 
-    let band_height_px = header_bottom_px.max(body_origin_px);
-    if band_height_px <= 0.0 {
+    let band_height_px = if header_cell_ids.is_empty() {
+        0.0
+    } else {
+        header_bottom_px.max(body_origin_px)
+    };
+    if !header_cell_ids.is_empty() && band_height_px <= 0.0 {
+        return None;
+    }
+
+    // StudioMaak fork: the footer band, measured the same way and subject to
+    // the mirrored guard. A `table-footer-group` that does not sit below the
+    // body keeps its in-flow offset (a `display: table-row-group` `<tfoot>`,
+    // or a source-order one the reorder pass left alone), and repeating it
+    // from mid-table would draw it over rows the walk already placed.
+    let body_bottom_px = body_cell_ids
+        .iter()
+        .filter_map(|&id| {
+            doc.get_node(id)
+                .map(|n| n.final_layout.location.y + n.final_layout.size.height)
+        })
+        .reduce(f32::max)
+        .unwrap_or(0.0);
+    let footer_span = footer_cell_ids
+        .iter()
+        .filter_map(|&id| doc.get_node(id))
+        .map(|n| {
+            (
+                n.final_layout.location.y,
+                n.final_layout.location.y + n.final_layout.size.height,
+            )
+        })
+        .reduce(|(t1, b1), (t2, b2)| (t1.min(t2), b1.max(b2)));
+    let footer_top_px = footer_span.map(|(top, _)| top).unwrap_or(0.0);
+    let footer_band_height_px = match footer_span {
+        Some((top, bottom))
+            if top.is_finite() && bottom.is_finite() && top + 0.5 >= body_bottom_px =>
+        {
+            bottom - top
+        }
+        _ => {
+            footer_cell_ids.clear();
+            0.0
+        }
+    };
+    if footer_band_height_px <= 0.0 {
+        footer_cell_ids.clear();
+    }
+    if header_cell_ids.is_empty() && footer_cell_ids.is_empty() {
         return None;
     }
 
@@ -1932,10 +2488,13 @@ fn repeating_table_header(
     Some(RepeatingTableHeader {
         table_id,
         header_cell_ids,
+        footer_cell_ids,
         body_cell_ids,
         body_origin_px,
         band_height_px,
         first_body_lead_px,
+        footer_band_height_px,
+        footer_top_px,
     })
 }
 
@@ -2035,16 +2594,21 @@ fn fragmented_descendant_page_extent(
     })
 }
 
-fn record_header_template(
+/// Records one band's cells (and their subtrees) at `table_y`, as the template
+/// every later page clones.
+///
+/// StudioMaak fork: takes a cell slice rather than the whole
+/// `RepeatingTableHeader`, so the footer band records through the same code.
+fn record_band_template(
     geometry: &mut PaginationGeometryTable,
     doc: &BaseDocument,
-    header: &RepeatingTableHeader,
+    cell_ids: &[usize],
     page_index: u32,
     table_x: f32,
     table_y: f32,
     depth: usize,
 ) {
-    for &cell_id in &header.header_cell_ids {
+    for &cell_id in cell_ids {
         let Some(cell) = doc.get_node(cell_id) else {
             continue;
         };
@@ -2061,6 +2625,7 @@ fn record_header_template(
                 y: cell_y.as_px(),
                 width: layout.size.width.as_px(),
                 height: layout.size.height.as_px(),
+                part: BoxPart::WHOLE,
             });
         record_subtree_descendants(
             geometry,
@@ -2130,9 +2695,13 @@ fn fragment_repeating_table(
     initial_page_occupied: bool,
     remaining_repeat_budget: &mut usize,
 ) -> (u32, f32) {
-    if header.band_height_px >= page_height_px {
+    // StudioMaak fork: the two bands share the page, so the fallback tests
+    // their sum — a header and footer that together leave no strip would
+    // otherwise reserve the whole page and starve every body row.
+    let footer_band_px = header.footer_band_height_px;
+    if header.band_height_px + footer_band_px >= page_height_px {
         log::warn!(
-            "repeating table header band ({:.2}px) is not smaller than the page ({page_height_px:.2}px); using whole-table fallback",
+            "repeating table bands (header {:.2}px + footer {footer_band_px:.2}px) are not smaller than the page ({page_height_px:.2}px); using whole-table fallback",
             header.band_height_px
         );
         return fragment_block_subtree_inner(
@@ -2162,8 +2731,8 @@ fn fragment_repeating_table(
     // both rows on page 1). An orphaned header row is never useful output, and
     // css-tables-3 likewise bounds repetition to cases where it does not eat
     // the page.
-    let first_row_reserve = header.band_height_px + header.first_body_lead_px;
-    let band_overflows = cursor_in + header.band_height_px > page_height_px;
+    let first_row_reserve = header.band_height_px + footer_band_px + header.first_body_lead_px;
+    let band_overflows = cursor_in + header.band_height_px + footer_band_px > page_height_px;
     // The band fits but its first body row does not: starting here would emit
     // a header with nothing under it. Only worth moving if the pair actually
     // fits on an empty page — an oversized first row has to start somewhere,
@@ -2177,17 +2746,30 @@ fn fragment_repeating_table(
         (page_in, cursor_in)
     };
     let mut header_template = PaginationGeometryTable::new();
-    record_header_template(
+    record_band_template(
         &mut header_template,
         doc,
-        header,
+        &header.header_cell_ids,
         first_page,
         parent_x_in_body,
         first_table_top,
         depth,
     );
 
-    let body_page_height = page_height_px - header.band_height_px;
+    // Recorded band-relative (its own top at y = 0), so it can be placed at
+    // whatever y each page's last body row leaves free.
+    let mut footer_template = PaginationGeometryTable::new();
+    record_band_template(
+        &mut footer_template,
+        doc,
+        &header.footer_cell_ids,
+        first_page,
+        parent_x_in_body,
+        -header.footer_top_px,
+        depth,
+    );
+
+    let body_page_height = page_height_px - header.band_height_px - footer_band_px;
     let mut body_geometry = PaginationGeometryTable::new();
     let (body_end_page, body_end_cursor) = fragment_block_subtree_inner(
         &mut body_geometry,
@@ -2241,6 +2823,12 @@ fn fragment_repeating_table(
         .collect();
 
     let mut table_pages = BTreeMap::<u32, f32>::new();
+    // StudioMaak fork: lowest body content on each page, so a repeated footer
+    // lands immediately under the last row placed there rather than flush to
+    // the page bottom — where both references put it (WeasyPrint's
+    // `layout/table.py::all_groups_layout` translates the footer to
+    // `end_position_y`).
+    let mut page_body_bottom = BTreeMap::<u32, f32>::new();
     for (node_id, mut source) in body_geometry {
         source.fragments.sort_by_key(|fragment| fragment.page_index);
         if node_id == header.table_id {
@@ -2270,6 +2858,11 @@ fn fragment_repeating_table(
                 .retain(|fragment| body_content_pages.contains(&fragment.page_index));
             for fragment in &mut source.fragments {
                 fragment.y = (fragment.y.to_f32() + header.band_height_px).as_px();
+                let bottom = fragment.y.to_f32() + fragment.height.to_f32();
+                page_body_bottom
+                    .entry(fragment.page_index)
+                    .and_modify(|current| *current = current.max(bottom))
+                    .or_insert(bottom);
             }
         }
         let target = geometry.entry(node_id).or_default();
@@ -2290,6 +2883,7 @@ fn fragment_repeating_table(
                     y: first_table_top.as_px(),
                     width: parent_w.as_px(),
                     height: header.band_height_px.as_px(),
+                    part: BoxPart::WHOLE,
                 },
             );
         first_table_top
@@ -2302,18 +2896,106 @@ fn fragment_repeating_table(
         first_table_top,
         remaining_repeat_budget,
     );
+    append_repeated_footer_fragments(
+        geometry,
+        &footer_template,
+        &table_pages,
+        &page_body_bottom,
+        header.table_id,
+        header.band_height_px,
+        footer_band_px,
+        page_height_px,
+        remaining_repeat_budget,
+    );
 
     // The band only occupies space on pages that kept a table fragment. A
     // trailing forced break can leave the end page with none (see the `retain`
     // above), and adding the band here would push the table's next sibling down
-    // by a header that was never drawn.
+    // by a header that was never drawn. The repeated footer is placed from the
+    // same `table_pages` list, so it is absent on that page too.
     let end_page_carries_band = table_pages.iter().any(|&(page, _)| page == body_end_page);
     let end_cursor = if end_page_carries_band {
-        body_end_cursor + header.band_height_px
+        body_end_cursor + header.band_height_px + footer_band_px
     } else {
         body_end_cursor
     };
     (body_end_page, end_cursor)
+}
+
+/// Places the repeated `<tfoot>` band on every page the table spans.
+///
+/// StudioMaak fork; the mirror of [`append_repeated_header_fragments`]. Three
+/// things differ from the header's replay:
+///
+/// - the template is band-relative, so each page picks its own `y` rather than
+///   inheriting the table top;
+/// - that `y` is the bottom of the last body content on the page, clamped so
+///   the band still ends inside the page box — the strip was reserved for it
+///   by `body_page_height`, so a full page puts it flush and a short last page
+///   puts it directly under the final row;
+/// - the table's own fragment is grown to cover the band, so its background
+///   and border span the footer the way they span the header.
+#[allow(clippy::too_many_arguments)]
+fn append_repeated_footer_fragments(
+    geometry: &mut PaginationGeometryTable,
+    template: &PaginationGeometryTable,
+    table_pages: &[(u32, f32)],
+    page_body_bottom: &BTreeMap<u32, f32>,
+    table_id: usize,
+    band_height_px: f32,
+    footer_band_px: f32,
+    page_height_px: f32,
+    remaining_repeat_budget: &mut usize,
+) {
+    if template.is_empty() || footer_band_px <= 0.0 {
+        return;
+    }
+    let repeats = table_pages.len() > 1;
+    let fragments_per_footer = template.values().map(|g| g.fragments.len()).sum::<usize>();
+
+    for &(page_index, table_top) in table_pages {
+        if *remaining_repeat_budget < fragments_per_footer {
+            log::warn!(
+                "repeating table footer fragment budget exhausted; skipping remaining pages"
+            );
+            return;
+        }
+        let band_top = page_body_bottom
+            .get(&page_index)
+            .copied()
+            .unwrap_or(table_top + band_height_px)
+            .min(page_height_px - footer_band_px)
+            .max(table_top);
+
+        for (&node_id, source) in template {
+            let target = geometry.entry(node_id).or_default();
+            target.is_repeat |= source.is_repeat || repeats;
+            target
+                .fragments
+                .extend(source.fragments.iter().map(|fragment| {
+                    let mut placed = fragment.clone();
+                    placed.page_index = page_index;
+                    placed.y = (band_top + fragment.y.to_f32()).as_px();
+                    placed
+                }));
+        }
+        *remaining_repeat_budget -= fragments_per_footer;
+
+        // Grow the table's own slice on this page so its background and
+        // border reach the bottom of the band.
+        if let Some(geom) = geometry.get_mut(&table_id) {
+            for fragment in geom
+                .fragments
+                .iter_mut()
+                .filter(|fragment| fragment.page_index == page_index)
+            {
+                let wanted = band_top + footer_band_px - fragment.y.to_f32();
+                if wanted > fragment.height.to_f32() {
+                    fragment.height = wanted.as_px();
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2352,6 +3034,7 @@ fn fragment_block_subtree_inner(
                 y: cursor_in.as_px(),
                 width: parent_w.as_px(),
                 height: h.as_px(),
+                part: BoxPart::WHOLE,
             });
         return (page_in, cursor_in + h);
     }
@@ -2365,19 +3048,30 @@ fn fragment_block_subtree_inner(
     // starts. We close one parent fragment and start a new one each
     // time we cross a page boundary.
     let mut page_start_y = cursor_in;
-    // fulgur-kv0r: parent-relative y of the first in-flow child on
-    // the current page strip. Taffy's `layout.location.y` is in the
-    // parent's full coordinate system (same value across page
-    // splits); each child's page-local y becomes
-    // `page_start_y + (this_top_in_parent - page_taffy_origin)`,
-    // which gives:
-    // - block siblings: sequential placement (same as cursor-advance)
-    // - grid / flex parallel siblings: same y (Taffy reports same
-    //   `location.y` for cards in the same row, so the offset
-    //   collapses to the row's first y).
-    let mut page_taffy_origin = initial_taffy_origin;
-    let mut origin_pending_target_y: Option<f32> = None;
-    let mut origin_pending_same_row: Option<(f32, f32, f32)> = None;
+    // The previous box. Before the first child it is the parent's own
+    // start: `initial_taffy_origin` (0 for a plain container, so the first
+    // child's `location.y` is the parent's padding + border) maps to
+    // `cursor_in`.
+    let mut prev = PrevBox {
+        bottom: initial_taffy_origin,
+        end: cursor_in,
+        split: false,
+    };
+    // Set by every forced page advance that leaves the *next* box to open
+    // the new page (`break-after: page`); that box goes at the page top
+    // instead of after `prev`. A `display: none` sibling generates no box,
+    // so it does not consume this.
+    let mut at_page_top = false;
+    // Set together with `at_page_top` by a `break-after: page`, consumed by
+    // the next box with a non-zero height: it keeps its own collapsed
+    // block-start margin (css-break-3 §5.4). Mirrors
+    // `fragment_pagination_root`, whose zero-height children `continue`
+    // before the gap fold.
+    let mut margin_after_forced_break = false;
+    // The page this walker last placed a box with a height on: on that
+    // page the next child has a sibling above it, i.e. a class A break
+    // point before it.
+    let mut box_placed_on: Option<u32> = None;
     // fulgur-uebl: tracks the previous in-flow sibling's used page-name
     // for implicit forced-break detection; see `fragment_pagination_root`
     // for the rationale and the outer-Option semantics.
@@ -2424,33 +3118,23 @@ fn fragment_block_subtree_inner(
     // `layout_children` without that fix would lose the parent's
     // pre-recursion-page fragment in mo-006/008 (flex/grid + tall
     // monolithic + trailing inline text).
-    let walk_children = children_override.map(Vec::from).unwrap_or_else(|| {
-        let layout_children_borrow = parent.layout_children.borrow();
-        layout_children_borrow
-            .as_deref()
-            .filter(|v| !v.is_empty())
-            .map(Vec::from)
-            .unwrap_or_else(|| parent.children.clone())
-    });
-    for &child_id in &walk_children {
+    //
+    // `flow_items` drops whitespace-only text and out-of-flow children,
+    // same as `fragment_pagination_root`.
+    let items = match children_override {
+        Some(ids) => flow_items_of(doc, ids),
+        None => flow_items_of(doc, &flow_child_ids(parent)),
+    };
+    let rows = if allow_same_row_rebase {
+        flow_rows(&items)
+    } else {
+        vec![None; items.len()]
+    };
+    for (item, row) in items.into_iter().zip(rows) {
+        let child_id = item.node;
         let Some(child) = doc.get_node(child_id) else {
             continue;
         };
-        // Whitespace-only text — same skip as `fragment_pagination_root`.
-        if crate::blitz_adapter::is_whitespace_only_text_node(child) {
-            continue;
-        }
-        // CSS 2.1 §10.6.4: out-of-flow children do not contribute to
-        // their containing block's normal-flow height.
-        {
-            use ::style::properties::longhands::position::computed_value::T as Pos;
-            let is_out_of_flow = child.primary_styles().is_some_and(|s| {
-                matches!(s.get_box().clone_position(), Pos::Absolute | Pos::Fixed)
-            });
-            if is_out_of_flow {
-                continue;
-            }
-        }
         let layout = child.final_layout;
         // fulgur-2m6w: same non-finite guard as `fragment_pagination_root`.
         // A nested child with a non-finite Taffy height (`+inf` / `NaN`, or
@@ -2495,62 +3179,53 @@ fn fragment_block_subtree_inner(
             Some(crate::draw_primitives::BreakAfter::Page)
         );
 
-        // Compute Taffy parent-relative top early — both the zero-
-        // height path below and the non-zero path further down use
-        // it (and break-before / break-after rebases the
-        // `page_taffy_origin` against it on page advance).
+        // Taffy parent-relative top.
         let this_top_in_parent = layout.location.y;
 
-        // fulgur-ysms: row-level co-split for flex/grid containers.
-        // Must run BEFORE origin_pending_target_y is consumed so that
-        // restoring page_taffy_origin is consistent.
-        if allow_same_row_rebase {
-            let same_row = row_state
-                .as_ref()
-                .map(|rs| this_top_in_parent < rs.row_bottom - 0.5);
-            match same_row {
-                Some(true) => {
-                    let rs = row_state.as_ref().unwrap();
-                    if rs.crossed_by_recursion {
-                        // Co-split: a previous cell in this row crossed a page
-                        // boundary via recursion. Restore to the row-start state
-                        // so this cell's recursion begins at the same (page,
-                        // cursor) — both cells will independently fragment and
-                        // their results are merged via max_end_*.
-                        //
-                        // Also clear origin_pending_* set by the previous cell's
-                        // recursion: the restored page_taffy_origin is the one
-                        // that puts THIS cell at the correct row-start y, and the
-                        // previous cell's pending origin would incorrectly shift
-                        // page_taffy_origin again.
-                        page_index = rs.start_page;
-                        cursor_y = rs.start_cursor_y;
-                        page_start_y = rs.start_page_start_y;
-                        page_taffy_origin = rs.start_page_taffy_origin;
-                        initial_page_occupied = rs.start_initial_page_occupied;
-                        origin_pending_target_y = None;
-                        origin_pending_same_row = None;
-                    }
-                    // If crossed_by_recursion is false (e.g., a previous cell
-                    // crossed via the non-recursion strip-overflow path), the
-                    // existing origin_pending_same_row mechanism already handles
-                    // correct placement — no additional restore is needed.
+        // fulgur-ysms: row-level co-split for flex/grid containers. Rows
+        // come from `flow_rows`; a box-less child is in none and leaves the
+        // open row alone.
+        if let Some(row) = row {
+            if let Some(rs) = row_state.as_ref().filter(|rs| rs.row == row) {
+                if rs.crossed_by_recursion {
+                    // Co-split: a previous cell in this row crossed a page
+                    // boundary via recursion. Restore to the row-start state
+                    // so this cell's recursion begins at the same (page,
+                    // cursor) — both cells will independently fragment and
+                    // their results are merged via max_end_*.
+                    page_index = rs.start_page;
+                    cursor_y = rs.start_cursor_y;
+                    page_start_y = rs.start_page_start_y;
+                    prev = rs.start_prev;
+                    box_placed_on = rs.start_box_placed_on;
+                    at_page_top = rs.start_at_page_top;
+                    margin_after_forced_break = rs.start_margin_after_forced_break;
+                    initial_page_occupied = rs.start_initial_page_occupied;
                 }
-                Some(false) => {
-                    // New row: advance outer cursor to the max end reached
-                    // across all cells in the previous row.
-                    let rs = row_state.take().unwrap();
-                    page_index = rs.max_end_page;
-                    cursor_y = rs.max_end_cursor_y;
-                    if rs.max_end_page > rs.start_page {
-                        page_start_y = 0.0;
-                        origin_pending_target_y = Some(rs.max_end_cursor_y);
-                        origin_pending_same_row = None;
-                    } else {
-                        page_start_y = rs.start_page_start_y;
-                    }
+                // Otherwise the cell continues from the previous one: same
+                // row means same Taffy top, so `prev.place` puts it beside
+                // that cell, on whichever page that cell ended up.
+            } else if let Some(rs) = row_state.take() {
+                // New row: continue after the previous row. Its Taffy bottom
+                // edge maps to the furthest any of its cells' boxes reached,
+                // which need not be the cell with the lowest Taffy bottom
+                // once cells have split or moved independently.
+                let crossed = rs.max_end_page > rs.start_page;
+                page_index = rs.max_end_page;
+                cursor_y = rs.max_end_cursor_y;
+                if let Some(zero_box) = rs.end_zero_box {
+                    prev = zero_box;
+                } else if rs.box_end.is_finite() && rs.box_end_page == rs.max_end_page {
+                    prev = PrevBox {
+                        bottom: rs.row_bottom,
+                        end: rs.box_end,
+                        split: crossed,
+                    };
                 }
-                None => {}
+                // The row placed boxes on the page it ended on, unless it
+                // ended with a forced break onto a page that is still empty.
+                box_placed_on = (rs.max_end_cursor_y > 0.0).then_some(rs.max_end_page);
+                page_start_y = if crossed { 0.0 } else { rs.start_page_start_y };
             }
             if row_state.is_none() {
                 // First cell in a new row: snapshot current state.
@@ -2558,13 +3233,19 @@ fn fragment_block_subtree_inner(
                     start_page: page_index,
                     start_cursor_y: cursor_y,
                     start_page_start_y: page_start_y,
-                    start_page_taffy_origin: page_taffy_origin,
+                    start_prev: prev,
+                    start_box_placed_on: box_placed_on,
+                    start_at_page_top: at_page_top,
+                    start_margin_after_forced_break: margin_after_forced_break,
                     start_initial_page_occupied: initial_page_occupied,
                     started_on_occupied_strip: initial_page_occupied,
                     max_end_page: page_index,
                     max_end_cursor_y: cursor_y,
-                    _row_top: this_top_in_parent,
                     row_bottom: this_top_in_parent + child_h,
+                    box_end_page: page_index,
+                    box_end: f32::NEG_INFINITY,
+                    end_zero_box: None,
+                    row,
                     emitted_parent_pages: BTreeSet::new(),
                     crossed_by_recursion: false,
                 });
@@ -2573,15 +3254,7 @@ fn fragment_block_subtree_inner(
             }
         }
 
-        if let Some(mut target_y) = origin_pending_target_y.take() {
-            if let Some((row_top, row_bottom, same_row_y)) = origin_pending_same_row.take()
-                && this_top_in_parent < row_bottom - 0.5
-            {
-                target_y = same_row_y + (this_top_in_parent - row_top);
-            }
-            page_taffy_origin = this_top_in_parent - (target_y - page_start_y);
-        }
-
+        let is_box = item.kind == FlowKind::Box;
         if child_h <= 0.0 {
             // Phase 2.3 fix: zero-height **element** nodes still
             // need to enter geometry so their counter / string-set
@@ -2602,14 +3275,40 @@ fn fragment_block_subtree_inner(
                         y: page_start_y.as_px(),
                         width: parent_w.as_px(),
                         height: (cursor_y - page_start_y).as_px(),
+                        part: BoxPart::WHOLE,
                     });
                 page_index += 1;
                 cursor_y = 0.0;
                 page_start_y = 0.0;
-                // Zero-height break-before: this child IS the first
-                // on the new page — apply origin rebase eagerly.
-                page_taffy_origin = this_top_in_parent;
-                (origin_pending_target_y, origin_pending_same_row) = (None, None);
+                // Zero-height break-before: this child opens the new page.
+                // A box-less one leaves that to the next box.
+                at_page_top = true;
+            }
+            if is_box {
+                // A real zero-height box is placed like any other and is
+                // the previous box for its successor, which so keeps its
+                // gap to it (the box's own `margin-bottom`). A box-less
+                // child (`display: none`, which includes running elements
+                // after GCPM rewrites them) is never the previous box:
+                // Taffy reports it at y=0.
+                let y = if std::mem::take(&mut at_page_top) {
+                    page_start_y
+                } else {
+                    prev.place(this_top_in_parent)
+                };
+                prev = PrevBox {
+                    bottom: this_top_in_parent,
+                    end: y,
+                    split: false,
+                };
+                // It never moves the row's end, but when the row ends
+                // here it is the box the next row follows.
+                if let Some(ref mut rs) = row_state
+                    && page_index == rs.max_end_page
+                    && cursor_y >= rs.max_end_cursor_y
+                {
+                    rs.end_zero_box = Some(prev);
+                }
             }
             if child.element_data().is_some() {
                 geometry
@@ -2622,6 +3321,7 @@ fn fragment_block_subtree_inner(
                         y: cursor_y.as_px(),
                         width: child_w.as_px(),
                         height: 0.0_f32.as_px(),
+                        part: BoxPart::WHOLE,
                     });
             }
             // Honour `break-after: page` for zero-height elements
@@ -2638,13 +3338,23 @@ fn fragment_block_subtree_inner(
                         y: page_start_y.as_px(),
                         width: parent_w.as_px(),
                         height: (cursor_y - page_start_y).as_px(),
+                        part: BoxPart::WHOLE,
                     });
                 page_index += 1;
                 cursor_y = 0.0;
                 page_start_y = 0.0;
-                // Zero-height break-after: NEXT child is the first
-                // on the new page — defer origin rebase.
-                (origin_pending_target_y, origin_pending_same_row) = (Some(page_start_y), None);
+                // Zero-height break-after: the NEXT box opens the new page.
+                at_page_top = true;
+                margin_after_forced_break = true;
+                // In a flex/grid container the next item opens a new row and
+                // restores `max_end_*`; without this the break's page advance
+                // is undone and the item lands on the earlier page.
+                if let Some(ref mut rs) = row_state
+                    && page_index > rs.max_end_page
+                {
+                    rs.max_end_page = page_index;
+                    rs.max_end_cursor_y = cursor_y;
+                }
             }
             if !is_float {
                 prev_used_page = Some(used_end.clone());
@@ -2652,15 +3362,26 @@ fn fragment_block_subtree_inner(
             continue;
         }
 
-        // fulgur-kv0r: place the child at its Taffy-reported parent-
-        // relative y, offset by the parent's start on the current
-        // page (`page_start_y`) and rebased against
-        // `page_taffy_origin` so the first child on each page strip
-        // lands at `page_start_y` regardless of its absolute parent
-        // y. For grid / flex parallel siblings (same `location.y`),
-        // this places them at the same page-local y; for sequential
-        // block flow, it matches Taffy's stacked positions exactly.
-        let mut child_page_y = page_start_y + (this_top_in_parent - page_taffy_origin);
+        // Place the child after the previous box, keeping Taffy's gap
+        // between the two. For grid / flex parallel siblings (same
+        // `location.y`) the gap is minus the previous cell's height, which
+        // puts them at the same page-local y; for sequential block flow it
+        // matches Taffy's stacked positions exactly. The first box after a
+        // `break-after: page` opens the new page instead.
+        let mut child_page_y = if std::mem::take(&mut at_page_top) {
+            page_start_y
+        } else {
+            prev.place(this_top_in_parent)
+        };
+        // This child is the first box with a height after a forced
+        // `break-after`, so it keeps its own collapsed block-start margin
+        // (css-break-3 §5.4). Taffy folds a margin that collapsed through
+        // into its parent, so `location.y` can be 0 here while `margin.top`
+        // still names the retained value — which is why the margin is read
+        // rather than derived from the sibling gap.
+        if std::mem::take(&mut margin_after_forced_break) {
+            child_page_y += retained_margin_after_forced_break(&layout);
+        }
         // Update the cursor only when the child's bottom advances
         // past it. For block flow this matches cursor advancing by
         // `gap + child_h`; for grid parallel siblings the cursor
@@ -2683,17 +3404,21 @@ fn fragment_block_subtree_inner(
                     y: page_start_y.as_px(),
                     width: parent_w.as_px(),
                     height: (cursor_y - page_start_y).as_px(),
+                    part: BoxPart::WHOLE,
                 });
             page_index += 1;
-            cursor_y = 0.0;
             page_start_y = 0.0;
             // The breaking child is the first in-flow child on the
-            // new page strip. Rebase the Taffy origin to its
-            // `this_top_in_parent` so it lands at `page_start_y` (= 0)
-            // — discarding the inter-child gap, matching CSS 3
-            // Fragmentation §3 (margins at forced breaks truncate).
-            page_taffy_origin = this_top_in_parent;
-            child_page_y = 0.0;
+            // new page strip. It lands at `page_start_y` (= 0) **plus its
+            // own block-start margin**:
+            // css-break-3 §5.4 truncates the margins adjoining the break on
+            // the before side (the previous sibling's `margin-bottom`, which
+            // is the rest of the inter-child gap) but preserves the ones
+            // after it. See `retained_margin_after_forced_break` — the
+            // comment this replaces read §5.4 as truncating both sides.
+            let retained = retained_margin_after_forced_break(&layout);
+            cursor_y = retained;
+            child_page_y = retained;
         }
 
         // (Strip-overflow page cut moved below the recursion gate as
@@ -2755,10 +3480,10 @@ fn fragment_block_subtree_inner(
             // itself this paragraph (`cursor_y == page_start_y`, the
             // fulgur-2s7p.1 repro shape), this is skipped and the split
             // begins right where the container currently sits.
-            let para_total_h = line_metrics
-                .last()
-                .map(|l| l.1 - line_metrics[0].0)
-                .unwrap_or(child_h);
+            // Measured by the lines and the box's own border and padding, not
+            // by `child_h` (see the body walker's same pre-check).
+            let insets = BlockInsets::of(&layout);
+            let para_total_h = paragraph_fit_height(&line_metrics, insets);
             // codex P1: `entry_page_index` is captured *before* the
             // split-before advance below, so `new_page_index >
             // entry_page_index` (checked further down) is true whenever
@@ -2799,7 +3524,7 @@ fn fragment_block_subtree_inner(
                             // (`row_state.is_some()`, gated the same way
                             // `should_emit` above is): a later same-row
                             // sibling cell can restore this same page
-                            // (`origin_pending_same_row`) and paint past
+                            // (the row-start restore) and paint past
                             // `cursor_y`, so the parent fragment must
                             // already cover the whole strip to avoid a gap
                             // under that restored content. Outside a row
@@ -2817,20 +3542,13 @@ fn fragment_block_subtree_inner(
                             } else {
                                 (cursor_y - page_start_y).as_px()
                             },
+                            part: BoxPart::WHOLE,
                         });
                 }
                 page_index += 1;
                 page_start_y = 0.0;
-                // codex P1 (fulgur-2s7p.1 follow-up): this child is
-                // the first in-flow child on the new page strip —
-                // rebase `page_taffy_origin` to its own top, mirroring
-                // `break_before_page`'s rebase above. Without this,
-                // `new_page_index == pre_split_page` below can't tell
-                // this split-before advance happened, so the
-                // same-row / origin-pending bookkeeping is skipped and
-                // the next sibling computes `child_page_y` from the
-                // stale pre-advance origin.
-                page_taffy_origin = this_top_in_parent;
+                // This child is the first in-flow child on the new
+                // page strip.
                 child_page_y = 0.0;
             }
             let pre_split_page = page_index;
@@ -2850,6 +3568,8 @@ fn fragment_block_subtree_inner(
                 page_index,
                 page_height_px,
                 &line_metrics,
+                insets,
+                child_h,
             );
             // Same shape as the recursion branch's fulgur-oc51 fix
             // below: without a parent fragment per page the split
@@ -2873,6 +3593,7 @@ fn fragment_block_subtree_inner(
                                 y: page_start_y.as_px(),
                                 width: parent_w.as_px(),
                                 height: first_height.as_px(),
+                                part: BoxPart::WHOLE,
                             });
                     }
                 }
@@ -2892,12 +3613,25 @@ fn fragment_block_subtree_inner(
                                 y: 0.0_f32.as_px(),
                                 width: parent_w.as_px(),
                                 height: page_height_px.as_px(),
+                                part: BoxPart::WHOLE,
                             });
                     }
                 }
                 page_start_y = 0.0;
-                origin_pending_target_y = Some(new_cursor_y);
             }
+            // The next sibling follows this paragraph's box: its Taffy
+            // bottom maps to where the paragraph ended. On the page it
+            // started on that is its full box; after a split it is the end
+            // of its last line.
+            prev = PrevBox {
+                bottom: this_top_in_parent + child_h,
+                end: if new_page_index == pre_split_page {
+                    child_page_y + child_h
+                } else {
+                    new_cursor_y
+                },
+                split: new_page_index > pre_split_page,
+            };
             // CodeRabbit + codex P1: mirror the recursion branch's
             // same-row co-split bookkeeping (fulgur-ysms). Gated on
             // `entry_page_index` (captured before split-before), not
@@ -2907,20 +3641,15 @@ fn fragment_block_subtree_inner(
             // `pre_split_page`) still marks the row as crossed. Without
             // this, a multi-line `<p>` that is a grid/flex row's item
             // and crosses a page boundary — via either path — leaves
-            // `origin_pending_same_row` unset and `row_state`'s
-            // `crossed_by_recursion` false, so the row's *next*
+            // `row_state`'s `crossed_by_recursion` false, so the row's *next*
             // parallel item doesn't restore to the row-start state — it
             // gets placed after this paragraph's last fragment instead
             // of beside it, and the earlier-page row content is lost
             // for that sibling.
-            if new_page_index > entry_page_index {
-                let row_top = this_top_in_parent;
-                let row_bottom = row_top + child_h;
-                origin_pending_same_row =
-                    allow_same_row_rebase.then_some((row_top, row_bottom, 0.0));
-                if let Some(ref mut rs) = row_state {
-                    rs.crossed_by_recursion = true;
-                }
+            if new_page_index > entry_page_index
+                && let Some(ref mut rs) = row_state
+            {
+                rs.crossed_by_recursion = true;
             }
             page_index = new_page_index;
             // codex P2: mirror the recursion branch's fulgur-u0p0
@@ -2940,7 +3669,7 @@ fn fragment_block_subtree_inner(
             // split-before pre-check above fired, `cursor_y` still
             // holds its *stale pre-advance* value (the position before
             // the fresh-page rebase), since that block resets
-            // `page_start_y` / `page_taffy_origin` / `child_page_y` but
+            // `page_start_y` / `child_page_y` but
             // deliberately leaves `cursor_y` untouched (only the
             // grid/flex-row path needs it preserved across the
             // rebase). Taking `.max()` against that stale value here
@@ -2975,6 +3704,7 @@ fn fragment_block_subtree_inner(
                 new_cursor_y
             };
             initial_page_occupied = false;
+            box_placed_on = Some(page_index);
             if !is_float {
                 prev_used_page = Some(used_end.clone());
             }
@@ -2989,19 +3719,16 @@ fn fragment_block_subtree_inner(
                         y: page_start_y.as_px(),
                         width: parent_w.as_px(),
                         height: (cursor_y - page_start_y).as_px(),
+                        part: BoxPart::WHOLE,
                     });
                 page_index += 1;
                 cursor_y = 0.0;
                 page_start_y = 0.0;
-                (origin_pending_target_y, origin_pending_same_row) = (Some(page_start_y), None);
+                at_page_top = true;
+                margin_after_forced_break = true;
             }
             if let Some(ref mut rs) = row_state {
-                if page_index > rs.max_end_page
-                    || (page_index == rs.max_end_page && cursor_y > rs.max_end_cursor_y)
-                {
-                    rs.max_end_page = page_index;
-                    rs.max_end_cursor_y = cursor_y;
-                }
+                rs.note_end(page_index, cursor_y, prev);
             }
             continue;
         }
@@ -3019,7 +3746,6 @@ fn fragment_block_subtree_inner(
         // against the "parent CSS height > children sum" case where
         // recursion would emit a parent fragment shorter than
         // expected.
-        let available_strip = (page_height_px - cursor_y).max(0.0);
         // fulgur-7hf5: see body-direct branch — multicol containers
         // are atomic from the fragmenter's perspective.
         let is_multicol = crate::blitz_adapter::is_multicol_container(child);
@@ -3032,18 +3758,70 @@ fn fragment_block_subtree_inner(
         // before branch above leaves a sliver of its background behind
         // on the current page instead of moving the whole box.
         let avoid_fits_whole_page = avoid_inside && child_h <= page_height_px + 1.0;
-        let needs_recursion = !child.children.is_empty()
-            && !is_multicol
+        // These two walk the whole subtree and do not depend on where the
+        // child sits, so they are asked once.
+        let may_recurse = !child.children.is_empty() && !is_multicol;
+        let breaks_below = may_recurse
             && (has_forced_break_below(doc, child_id, column_styles, 0)
-                || has_page_name_change_below(doc, child_id, used_page_names, 0)
-                || (!avoid_fits_whole_page
-                    && would_split_block_subtree(
-                        doc,
-                        child_id,
-                        available_strip,
-                        page_height_px,
-                        0,
-                    )));
+                || has_page_name_change_below(doc, child_id, used_page_names, 0));
+        let needs_recursion_at = |cursor_y: f32| {
+            let available_strip = (page_height_px - cursor_y).max(0.0);
+            may_recurse
+                && (breaks_below
+                    || (!avoid_fits_whole_page
+                        && would_split_block_subtree(
+                            doc,
+                            child_id,
+                            available_strip,
+                            page_height_px,
+                            0,
+                        )))
+        };
+        let mut needs_recursion = needs_recursion_at(cursor_y);
+        // Entering the child in place puts its leading content on this
+        // page. When that does not fit and this walker already placed a box
+        // above it on this page, the break goes before the child (class A)
+        // and the child moves whole: there is no break point between a
+        // container's top and its first child. See
+        // `leading_unbreakable_extent`. In a flex / grid row "above" is
+        // judged where the row started, since the row's earlier cells sit
+        // beside this one.
+        let below_sibling = match row_state.as_ref() {
+            Some(rs) => rs.start_box_placed_on == Some(page_index),
+            None => box_placed_on == Some(page_index),
+        };
+        // The extent never exceeds the child's height, so a child that fits
+        // whole needs no measuring.
+        if needs_recursion
+            && below_sibling
+            && child_page_y + child_h > page_height_px
+            && child_page_y + leading_unbreakable_extent(doc, column_styles, child_id, depth + 1)
+                > page_height_px
+        {
+            let should_emit = row_state
+                .as_mut()
+                .map(|rs| rs.emitted_parent_pages.insert(page_index))
+                .unwrap_or(true);
+            if should_emit {
+                geometry
+                    .entry(parent_id)
+                    .or_default()
+                    .fragments
+                    .push(Fragment {
+                        page_index,
+                        x: parent_x_in_body.as_px(),
+                        y: page_start_y.as_px(),
+                        width: parent_w.as_px(),
+                        height: (cursor_y - page_start_y).as_px(),
+                        part: BoxPart::WHOLE,
+                    });
+            }
+            page_index += 1;
+            cursor_y = 0.0;
+            page_start_y = 0.0;
+            child_page_y = 0.0;
+            needs_recursion = needs_recursion_at(cursor_y);
+        }
         if needs_recursion {
             let occupied_before_recursion = initial_page_occupied;
             let row_started_on_occupied_strip = row_state
@@ -3171,6 +3949,7 @@ fn fragment_block_subtree_inner(
                                     y: page_start_y.as_px(),
                                     width: parent_w.as_px(),
                                     height: prev_height.as_px(),
+                                    part: BoxPart::WHOLE,
                                 });
                         } else if let Some(fragment) = geometry
                             .entry(parent_id)
@@ -3198,23 +3977,34 @@ fn fragment_block_subtree_inner(
                                     y: 0.0_f32.as_px(),
                                     width: parent_w.as_px(),
                                     height: page_height_px.as_px(),
+                                    part: BoxPart::WHOLE,
                                 });
                         }
                     }
                 }
                 page_start_y = 0.0;
-                origin_pending_target_y = Some(cursor_y);
-                let row_top = this_top_in_parent;
-                let row_bottom = row_top + child_h;
-                origin_pending_same_row =
-                    allow_same_row_rebase.then_some((row_top, row_bottom, 0.0));
+                // The next sibling follows where the child's content ended
+                // on the page the recursion left us on.
+                prev = PrevBox {
+                    bottom: this_top_in_parent + child_h,
+                    end: cursor_y,
+                    split: true,
+                };
                 // fulgur-ysms: mark that this row had a recursion-driven page
                 // cross so subsequent same-row cells know to co-split.
                 if let Some(ref mut rs) = row_state {
                     rs.crossed_by_recursion = true;
                 }
+            } else {
+                // Same page: the child's box ends where Taffy put it.
+                prev = PrevBox {
+                    bottom: this_top_in_parent + child_h,
+                    end: child_page_y + child_h,
+                    split: false,
+                };
             }
 
+            box_placed_on = Some(page_index);
             // Honour `break-after: page` after recursion.
             if break_after_page {
                 geometry
@@ -3227,22 +4017,19 @@ fn fragment_block_subtree_inner(
                         y: page_start_y.as_px(),
                         width: parent_w.as_px(),
                         height: (cursor_y - page_start_y).as_px(),
+                        part: BoxPart::WHOLE,
                     });
                 page_index += 1;
                 cursor_y = 0.0;
                 page_start_y = 0.0;
-                (origin_pending_target_y, origin_pending_same_row) = (Some(page_start_y), None);
+                at_page_top = true;
+                margin_after_forced_break = true;
             }
             if !is_float {
                 prev_used_page = Some(used_end.clone());
             }
             if let Some(ref mut rs) = row_state {
-                if page_index > rs.max_end_page
-                    || (page_index == rs.max_end_page && cursor_y > rs.max_end_cursor_y)
-                {
-                    rs.max_end_page = page_index;
-                    rs.max_end_cursor_y = cursor_y;
-                }
+                rs.note_end(page_index, cursor_y, prev);
             }
             continue;
         }
@@ -3272,15 +4059,14 @@ fn fragment_block_subtree_inner(
                         y: page_start_y.as_px(),
                         width: parent_w.as_px(),
                         height: (cursor_y - page_start_y).as_px(),
+                        part: BoxPart::WHOLE,
                     });
             }
             page_index += 1;
             cursor_y = 0.0;
             page_start_y = 0.0;
-            // Forced to a fresh page: rebase the Taffy origin so the
-            // current child lands at page_start_y (= 0) on the new
-            // page. Sequential siblings then continue from this point.
-            page_taffy_origin = this_top_in_parent;
+            // Moved to a fresh page: the child lands at page_start_y.
+            // Sequential siblings then continue from it.
             child_page_y = 0.0;
         }
         initial_page_occupied = false;
@@ -3300,6 +4086,7 @@ fn fragment_block_subtree_inner(
                 y: child_page_y.as_px(),
                 width: child_w.as_px(),
                 height: child_h.as_px(),
+                part: BoxPart::WHOLE,
             });
         record_subtree_descendants(
             geometry,
@@ -3316,6 +4103,12 @@ fn fragment_block_subtree_inner(
         // `cursor_y` to `max(cursor_y, child_page_y + child_h)` —
         // the per-row max bottom).
         cursor_y = cursor_y.max(child_page_y + child_h);
+        prev = PrevBox {
+            bottom: this_top_in_parent + child_h,
+            end: child_page_y + child_h,
+            split: false,
+        };
+        box_placed_on = Some(page_index);
 
         // Honour `break-after: page` after the child fragment lands
         // (and the descendant walk records same-page entries).
@@ -3330,22 +4123,19 @@ fn fragment_block_subtree_inner(
                     y: page_start_y.as_px(),
                     width: parent_w.as_px(),
                     height: (cursor_y - page_start_y).as_px(),
+                    part: BoxPart::WHOLE,
                 });
             page_index += 1;
             cursor_y = 0.0;
             page_start_y = 0.0;
-            (origin_pending_target_y, origin_pending_same_row) = (Some(page_start_y), None);
+            at_page_top = true;
+            margin_after_forced_break = true;
         }
         if !is_float {
             prev_used_page = Some(used_end.clone());
         }
         if let Some(ref mut rs) = row_state {
-            if page_index > rs.max_end_page
-                || (page_index == rs.max_end_page && cursor_y > rs.max_end_cursor_y)
-            {
-                rs.max_end_page = page_index;
-                rs.max_end_cursor_y = cursor_y;
-            }
+            rs.note_end(page_index, cursor_y, prev);
         }
     }
 
@@ -3377,6 +4167,7 @@ fn fragment_block_subtree_inner(
             y: page_start_y.as_px(),
             width: parent_w.as_px(),
             height: (cursor_y - page_start_y).as_px(),
+            part: BoxPart::WHOLE,
         });
 
     (page_index, cursor_y)
@@ -3456,12 +4247,9 @@ fn fragment_inline_root(
     initial_page_index: u32,
     page_height_px: f32,
     line_metrics: &[(f32, f32)],
+    insets: BlockInsets,
+    box_height: f32,
 ) -> (u32, f32, usize) {
-    /// CSS 3 Fragmentation default for `orphans`.
-    const ORPHANS_MIN: usize = 2;
-    /// CSS 3 Fragmentation default for `widows`.
-    const WIDOWS_MIN: usize = 2;
-
     if line_metrics.is_empty() {
         return (initial_page_index, initial_cursor_y, 0);
     }
@@ -3474,7 +4262,16 @@ fn fragment_inline_root(
 
     for (i, &(_line_top_local, line_bottom_local)) in line_metrics.iter().enumerate() {
         let frag_top_local = line_metrics[fragment_start_idx].0;
-        let projected_bottom_in_body = paragraph_top_in_body + (line_bottom_local - frag_top_local);
+        // Border and padding above the current fragment's first line. Only
+        // the fragment with the box's start edge has them (css-break-3 §5.4:
+        // "no border and no padding are inserted at a break").
+        let top_inset = if fragment_start_idx == 0 {
+            insets.top
+        } else {
+            0.0
+        };
+        let projected_bottom_in_body =
+            paragraph_top_in_body + top_inset + (line_bottom_local - frag_top_local);
 
         if projected_bottom_in_body > page_height_px && i > fragment_start_idx {
             // fulgur-s67g Phase 2.1: honour widow / orphan minimums.
@@ -3507,13 +4304,21 @@ fn fragment_inline_root(
             // Emit them as one fragment, advance to the next page, and
             // start the next fragment at line i.
             let prev_line_bottom = line_metrics[i - 1].1;
-            let frag_h = prev_line_bottom - frag_top_local;
+            let frag_h = top_inset + (prev_line_bottom - frag_top_local);
             let frag = Fragment {
                 page_index,
                 x: paragraph_x.as_px(),
                 y: paragraph_top_in_body.as_px(),
                 width: width.as_px(),
                 height: frag_h.as_px(),
+                part: BoxPart {
+                    start_edge: fragment_start_idx == 0,
+                    end_edge: false,
+                    lines: Some(LineSlice {
+                        start: fragment_start_idx as u32,
+                        end: i as u32,
+                    }),
+                },
             };
             geometry.entry(child_id).or_default().fragments.push(frag);
             emitted += 1;
@@ -3524,22 +4329,69 @@ fn fragment_inline_root(
         }
     }
 
-    // Final fragment covers lines [fragment_start_idx, end).
+    // Final fragment covers lines [fragment_start_idx, end) and has the
+    // box's end edge.
     let frag_top_local = line_metrics[fragment_start_idx].0;
     let last_bottom_local = line_metrics.last().expect("non-empty checked above").1;
-    let frag_h = last_bottom_local - frag_top_local;
+    // A paragraph that did not break is as tall as layout made its box, like
+    // any other block: a `height` or `min-height` can make that taller than
+    // its lines. One that broke ends below its last line.
+    let (frag_h, part) = if fragment_start_idx == 0 {
+        (box_height, BoxPart::WHOLE)
+    } else {
+        (
+            last_bottom_local - frag_top_local + insets.bottom,
+            BoxPart {
+                start_edge: false,
+                end_edge: true,
+                lines: Some(LineSlice {
+                    start: fragment_start_idx as u32,
+                    end: total_lines as u32,
+                }),
+            },
+        )
+    };
     let frag = Fragment {
         page_index,
         x: paragraph_x.as_px(),
         y: paragraph_top_in_body.as_px(),
         width: width.as_px(),
         height: frag_h.as_px(),
+        part,
     };
     geometry.entry(child_id).or_default().fragments.push(frag);
     emitted += 1;
 
     let cursor_y = paragraph_top_in_body + frag_h;
     (page_index, cursor_y, emitted)
+}
+
+/// A box's border plus padding on the block axis, in CSS px.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BlockInsets {
+    top: f32,
+    bottom: f32,
+}
+
+impl BlockInsets {
+    fn of(layout: &taffy::Layout) -> Self {
+        Self {
+            top: layout.border.top + layout.padding.top,
+            bottom: layout.border.bottom + layout.padding.bottom,
+        }
+    }
+
+    fn total(self) -> f32 {
+        self.top + self.bottom
+    }
+}
+
+/// The height a paragraph needs to fit a page whole: its lines plus its own
+/// border and padding. Not the laid-out box height, because a `height` taller
+/// than the lines must not send a paragraph whose lines fit to the next page.
+/// `line_metrics` must be non-empty.
+fn paragraph_fit_height(line_metrics: &[(f32, f32)], insets: BlockInsets) -> f32 {
+    line_metrics[line_metrics.len() - 1].1 - line_metrics[0].0 + insets.total()
 }
 
 /// Per-page state for a named string emitted by `string-set:`.
@@ -3580,10 +4432,9 @@ pub struct PageRunningState {
 /// Source-order assumption: `geometry` is a `BTreeMap<usize, ..>` so
 /// iteration is by ascending NodeId. For body's direct children that
 /// matches DOM source order, since Blitz allocates ids sequentially
-/// during parse. Nested string-set declarations (markers attached to
-/// a `<span>` inside a `<p>`) are not in the fragmenter's geometry
-/// table today and so are silently dropped — same scope limitation as
-/// `fragment_pagination_root` itself.
+/// during parse, and nested nodes too: every element below a body
+/// child, including a 0×0 one such as an empty `<span>` inside a `<p>`
+/// or a `display: none` node, carries at least one fragment.
 pub fn collect_string_set_states(
     geometry: &PaginationGeometryTable,
     string_set_by_node: &BTreeMap<usize, Vec<(String, String)>>,
@@ -3688,10 +4539,7 @@ pub fn collect_running_element_states(
 /// Same source-order assumption as
 /// [`collect_string_set_states`]: the per-node counter ops are
 /// applied in the order they appear in the body's children list,
-/// approximated by `BTreeMap<NodeId, _>` iteration. Nested counter
-/// declarations on descendants of body's direct children are not in
-/// the fragmenter's geometry today and are silently dropped — same
-/// scope limitation as `fragment_pagination_root` itself.
+/// approximated by `BTreeMap<NodeId, _>` iteration.
 ///
 /// These are document counter values, which `@page` margin boxes do not
 /// read: they resolve only `page` / `pages` and every other name to 0
@@ -3855,6 +4703,7 @@ pub fn append_position_fixed_fragments(
                 y: y.as_px(),
                 width: w.as_px(),
                 height: h.as_px(),
+                part: BoxPart::WHOLE,
             });
             emitted += 1;
         }
@@ -3951,6 +4800,7 @@ fn record_fixed_subtree_descendants(
                 y: stored_y.as_px(),
                 width: w.as_px(),
                 height: h.as_px(),
+                part: BoxPart::WHOLE,
             });
             *emitted += 1;
         }
@@ -4035,17 +4885,161 @@ fn record_fixed_subtree_descendants(
     }
 }
 
-/// fulgur-a8m5: emit a Fragment for every body-direct
-/// `position: absolute` element whose effective containing block falls
-/// back to the viewport (when body's box collapses to zero because all
-/// of its children are out-of-flow — see CSS 2.1 §10.1.5 and the
-/// matching `viewport_size_px` body-zero fallback in
-/// `convert::positioned::resolve_cb_for_absolute`).
+/// Collect every `position: absolute` element whose containing block is
+/// the initial containing block — i.e. every ancestor between it and the
+/// root is `position: static` (CSS 2.1 §10.1: the CB is the nearest
+/// ancestor with a `position` other than `static`, else the ICB).
 ///
-/// `fragment_pagination_root` skips out-of-flow children unconditionally,
-/// so without this pass `<body><div style="position:absolute; bottom:0">…</div></body>`
-/// never reaches `pagination_geometry` and the v2 dispatch loop drops
-/// the element entirely (WPT `fixedpos-00{1,2,8}` ref-side breakage).
+/// Returns `(node_id, ancestor_offset)`, where `ancestor_offset` is the
+/// node's *parent's* border-box origin accumulated from `<body>` in CSS
+/// px. That is what an `auto` inset needs: an axis with no explicit
+/// inset keeps the static position, which Taffy reports relative to the
+/// immediate layout parent rather than to `<body>`.
+///
+/// Traversal rules, each mirroring a rule the abs / fixed passes already
+/// rely on:
+///   - `position: fixed` subtrees are skipped — [`append_position_fixed_fragments`]
+///     owns them, and it has already run by the time this pass does.
+///   - An `absolute` node is collected and **not** descended into: its own
+///     subtree (including nested absolutes) is walked by
+///     [`record_subtree_fragments_at_offset`], which resolves nested CBs
+///     itself.
+///   - Any other non-`static` node (`relative` / `sticky`) is a legitimate
+///     containing block, so its subtree is skipped entirely and Taffy's
+///     parent-relative placement stands.
+///
+/// `layout_children` is preferred over `children` so the accumulated
+/// offset stays in Taffy's frame when Stylo synthesized anonymous block
+/// wrappers (CSS 2.1 §9.2.1.1) — the same idiom as
+/// `record_subtree_descendants`.
+fn collect_icb_anchored_absolutes(
+    doc: &BaseDocument,
+    node_id: usize,
+    offset_from_body: (f32, f32),
+    depth: usize,
+    out: &mut Vec<(usize, (f32, f32))>,
+) {
+    use ::style::properties::longhands::position::computed_value::T as Pos;
+
+    if depth >= crate::MAX_DOM_DEPTH {
+        return;
+    }
+    let Some(node) = doc.get_node(node_id) else {
+        return;
+    };
+    let children: Vec<usize> = {
+        let borrow = node.layout_children.borrow();
+        match borrow.as_deref() {
+            Some(lc) if !lc.is_empty() => lc.to_vec(),
+            _ => node.children.clone(),
+        }
+    };
+    for child_id in children {
+        let Some(child) = doc.get_node(child_id) else {
+            continue;
+        };
+        let position = child
+            .primary_styles()
+            .map(|s| s.get_box().clone_position())
+            .unwrap_or(Pos::Static);
+        match position {
+            Pos::Fixed => continue,
+            Pos::Absolute => {
+                // `depth == 0` is a body-direct absolute, already emitted by
+                // the caller's own loop over `body.children`.
+                if depth > 0 {
+                    out.push((child_id, offset_from_body));
+                }
+            }
+            Pos::Static => collect_icb_anchored_absolutes(
+                doc,
+                child_id,
+                (
+                    offset_from_body.0 + child.final_layout.location.x,
+                    offset_from_body.1 + child.final_layout.location.y,
+                ),
+                depth + 1,
+                out,
+            ),
+            // `relative` / `sticky`: a real containing block for anything
+            // absolute below it. Leave that subtree to Taffy.
+            _ => continue,
+        }
+    }
+}
+
+/// Drop every Fragment the in-flow fragmenter recorded for `root_id`'s
+/// subtree, so [`record_subtree_fragments_at_offset`] can rewrite it
+/// without doubling up.
+///
+/// Body-direct absolutes never need this — `fragment_pagination_root`
+/// skips out-of-flow children, so nothing was recorded. Deeper ones do:
+/// `record_subtree_descendants` walks *all* children (it has no
+/// out-of-flow filter) and therefore recorded the whole absolute subtree
+/// at Taffy's parent-relative location.
+///
+/// `position: fixed` subtrees are left alone — the fixed pass runs before
+/// this one and its fragments are the source of truth for them.
+fn clear_subtree_fragments(
+    geometry: &mut PaginationGeometryTable,
+    doc: &BaseDocument,
+    root_id: usize,
+    depth: usize,
+) {
+    if depth >= crate::MAX_DOM_DEPTH {
+        return;
+    }
+    if let Some(geom) = geometry.get_mut(&root_id) {
+        geom.fragments.clear();
+    }
+    let Some(node) = doc.get_node(root_id) else {
+        return;
+    };
+    let children: Vec<usize> = {
+        let borrow = node.layout_children.borrow();
+        match borrow.as_deref() {
+            Some(lc) if !lc.is_empty() => lc.to_vec(),
+            _ => node.children.clone(),
+        }
+    };
+    for child_id in children {
+        let is_fixed = doc.get_node(child_id).is_some_and(|c| {
+            use ::style::properties::longhands::position::computed_value::T as Pos;
+            c.primary_styles()
+                .is_some_and(|s| matches!(s.get_box().clone_position(), Pos::Fixed))
+        });
+        if is_fixed {
+            continue;
+        }
+        clear_subtree_fragments(geometry, doc, child_id, depth + 1);
+    }
+}
+
+/// fulgur-a8m5: emit a Fragment for every `position: absolute` element
+/// whose effective containing block is the initial containing block — the
+/// page area (CSS 2.1 §10.1). That is every absolute with no positioned
+/// ancestor, whether it is a direct child of `<body>` or nested arbitrarily
+/// deep inside `position: static` boxes.
+///
+/// Two distinct reasons this pass has to exist, one per shape:
+///
+///   - **Body-direct.** `fragment_pagination_root` skips out-of-flow
+///     children unconditionally, so without this pass
+///     `<body><div style="position:absolute; bottom:0">…</div></body>`
+///     never reaches `pagination_geometry` at all and the v2 dispatch loop
+///     drops the element (WPT `fixedpos-00{1,2,8}` ref-side breakage).
+///   - **Nested (paperworx repro 12).** `record_subtree_descendants` *does*
+///     record absolute descendants, but at Taffy's location — and Taffy
+///     resolves an absolute child's insets against its immediate parent's
+///     box, not against the nearest positioned ancestor. One unstyled
+///     `<section>` in between was enough to re-anchor `bottom: 0` onto the
+///     wrapper. Those stale fragments are cleared
+///     ([`clear_subtree_fragments`]) and rewritten here.
+///
+/// A nested absolute is only taken over when it carries an explicit inset
+/// on at least one axis. With both axes `auto` there is no containing
+/// block question to answer — the used position *is* the static position,
+/// which the in-flow fragmenter already computed (and paginated) correctly.
 ///
 /// Each visited in-flow node emits fragments for every page intersected
 /// by its resolved y range; off-page elements (e.g. `bottom: -100vh` in
@@ -4140,6 +5134,64 @@ pub fn append_position_absolute_body_direct_fragments(
             pages,
             !body_has_in_flow_content,
             &mut emitted,
+            running_store,
+        );
+    }
+
+    // paperworx repro 12: the same treatment for absolutes further down
+    // the tree whose containing block is still the ICB. Taffy placed them
+    // against their immediate parent's box, which is only the CSS answer
+    // when that parent happens to be the nearest positioned ancestor.
+    let mut nested: Vec<(usize, (f32, f32))> = Vec::new();
+    collect_icb_anchored_absolutes(doc, body_id, (0.0, 0.0), 0, &mut nested);
+    for (child_id, ancestor_offset) in nested {
+        let Some(child) = doc.get_node(child_id) else {
+            continue;
+        };
+        // Both axes `auto` — the used position is the static position, and
+        // the in-flow fragmenter already recorded it (correctly, including
+        // its page assignment). Nothing to re-resolve.
+        let (explicit_x, explicit_y) = explicit_inset_axes(child);
+        if !explicit_x && !explicit_y {
+            continue;
+        }
+        let layout = child.final_layout;
+        let (w, h) = (layout.size.width, layout.size.height);
+        let (cb_x, cb_y) = resolve_viewport_cb_location(child, w, h, viewport_w_px, viewport_h_px)
+            .unwrap_or((layout.location.x, layout.location.y));
+        // Per axis: an explicit inset resolves against the ICB; an `auto`
+        // one keeps the static position, which Taffy reports relative to the
+        // immediate layout parent — hence `+ ancestor_offset`. For a
+        // body-direct absolute `ancestor_offset` would be `(0, 0)` and this
+        // reduces to the loop above, which is why that loop is left alone.
+        let resolved_x = if explicit_x {
+            cb_x
+        } else {
+            ancestor_offset.0 + layout.location.x
+        };
+        let resolved_y = if explicit_y {
+            cb_y
+        } else {
+            ancestor_offset.1 + layout.location.y
+        };
+        let page_stride_px = if uses_bottom_without_top(child) {
+            viewport_h_px.round()
+        } else {
+            viewport_h_px
+        };
+        clear_subtree_fragments(geometry, doc, child_id, 0);
+        record_subtree_fragments_at_offset(
+            geometry,
+            doc,
+            child_id,
+            (resolved_x, resolved_y),
+            body_offset_xy,
+            viewport_h_px,
+            page_stride_px,
+            pages,
+            !body_has_in_flow_content,
+            &mut emitted,
+            running_store,
         );
     }
 
@@ -4167,6 +5219,7 @@ fn record_subtree_fragments_at_offset(
     total_pages: u32,
     may_extend_pages: bool,
     emitted: &mut usize,
+    running_store: Option<&crate::gcpm::running::RunningElementStore>,
 ) {
     #[allow(clippy::too_many_arguments)]
     fn walk(
@@ -4196,6 +5249,7 @@ fn record_subtree_fragments_at_offset(
         cb_size: (f32, f32),
         depth: usize,
         emitted: &mut usize,
+        running_store: Option<&crate::gcpm::running::RunningElementStore>,
     ) {
         if depth >= crate::MAX_DOM_DEPTH {
             return;
@@ -4415,6 +5469,7 @@ fn record_subtree_fragments_at_offset(
                         y: stored_y.as_px(),
                         width: w.as_px(),
                         height: stored_h.as_px(),
+                        part: BoxPart::WHOLE,
                     });
                     *emitted += 1;
                 }
@@ -4427,6 +5482,49 @@ fn record_subtree_fragments_at_offset(
             let Some(child) = doc.get_node(child_id) else {
                 continue;
             };
+            // `position: running(name)` children are rewritten to
+            // `display: none` by `gcpm::parser::parse_gcpm`'s cleaned_css
+            // (they are removed from normal flow and repainted only via
+            // their `@page` margin box). A `display: none` node collapses
+            // to a zero-size Taffy box, so the generic below (height-gated
+            // on `h_for_paging > 0.0`) never records a geometry entry for
+            // it — unlike `fragment_pagination_root`'s in-flow body walk,
+            // which has the equivalent carve-out at the cursor level. Without
+            // this check here, a running element nested inside a
+            // `position: absolute` / body-direct-abs subtree never lands in
+            // `geometry`, so `collect_running_element_states` can't find its
+            // NodeId and the margin box it should populate renders empty
+            // (upstream PR #755; the `--css` + hidden-ancestor
+            // running-element bug).
+            // Mirror the main walk: record a zero-size marker at the
+            // running child's current subtree position and skip recursing
+            // into it (it has no flow content of its own to lay out).
+            if running_store.is_some_and(|s| s.instance_for_node(child_id).is_some()) {
+                if child.element_data().is_some() && page_h_px > 0.0 {
+                    let child_y_for_paging =
+                        root_xy_for_paging.1 + offset_in_subtree.1 + child.final_layout.location.y;
+                    let page_index = (child_y_for_paging / page_h_px).max(0.0).floor() as u32;
+                    let page_index = page_index.min(total_pages.saturating_sub(1));
+                    let stored_x =
+                        root_xy_for_paging.0 + offset_in_subtree.0 + child.final_layout.location.x
+                            - body_offset.0;
+                    let stored_y =
+                        child_y_for_paging - (page_index as f32) * page_h_px - body_offset.1;
+                    geometry
+                        .entry(child_id)
+                        .or_default()
+                        .fragments
+                        .push(Fragment {
+                            page_index,
+                            x: stored_x.as_px(),
+                            y: stored_y.as_px(),
+                            width: 0.0_f32.as_px(),
+                            height: 0.0_f32.as_px(),
+                            part: BoxPart::WHOLE,
+                        });
+                }
+                continue;
+            }
             // Out-of-flow descendants:
             //   - `position: fixed` is a repeat element handled by
             //     `append_position_fixed_fragments`; skip it here so it
@@ -4500,6 +5598,7 @@ fn record_subtree_fragments_at_offset(
                             child_cb_size,
                             depth + 1,
                             emitted,
+                            running_store,
                         );
                         continue;
                     }
@@ -4531,6 +5630,7 @@ fn record_subtree_fragments_at_offset(
                 child_cb_size,
                 depth + 1,
                 emitted,
+                running_store,
             );
             if has_contain_size(child) {
                 monolithic_y_adjust += (child.final_layout.size.height - page_h_px).max(0.0);
@@ -4558,6 +5658,7 @@ fn record_subtree_fragments_at_offset(
         (0.0, 0.0),
         0,
         emitted,
+        running_store,
     );
 }
 
@@ -4944,6 +6045,67 @@ fn compute_pagination_layout(
 
 #[cfg(test)]
 mod tests {
+    fn whole_fragment(page_index: u32) -> super::Fragment {
+        use crate::units::F32Units;
+        super::Fragment {
+            page_index,
+            x: 0.0_f32.as_px(),
+            y: 0.0_f32.as_px(),
+            width: 100.0_f32.as_px(),
+            height: 50.0_f32.as_px(),
+            part: super::BoxPart::WHOLE,
+        }
+    }
+
+    fn edges(geom: &super::PaginationGeometry) -> Vec<(bool, bool)> {
+        geom.fragments
+            .iter()
+            .map(|f| (f.part.start_edge, f.part.end_edge))
+            .collect()
+    }
+
+    #[test]
+    fn mark_broken_edges_gives_the_first_and_last_page_their_edge() {
+        let mut table = super::PaginationGeometryTable::new();
+        table.entry(1).or_default().fragments =
+            vec![whole_fragment(2), whole_fragment(3), whole_fragment(4)];
+        super::mark_broken_edges(&mut table);
+        assert_eq!(
+            edges(&table[&1]),
+            vec![(true, false), (false, false), (false, true)]
+        );
+    }
+
+    #[test]
+    fn mark_broken_edges_leaves_unbroken_repeated_and_same_page_boxes() {
+        let mut table = super::PaginationGeometryTable::new();
+        // One fragment: not broken.
+        table.entry(1).or_default().fragments = vec![whole_fragment(0)];
+        // Repeated on every page (`position: fixed`): each copy is whole.
+        let repeated = table.entry(2).or_default();
+        repeated.fragments = vec![whole_fragment(0), whole_fragment(1)];
+        repeated.is_repeat = true;
+        // Two fragments on one page (multicol columns).
+        table.entry(3).or_default().fragments =
+            vec![whole_fragment(0), whole_fragment(0), whole_fragment(1)];
+        super::mark_broken_edges(&mut table);
+        for id in [1, 2, 3] {
+            assert!(
+                edges(&table[&id]).iter().all(|&e| e == (true, true)),
+                "node {id}: {:?}",
+                table[&id].fragments
+            );
+        }
+    }
+
+    /// The box height of a paragraph with these lines and no border or
+    /// padding, for `fragment_inline_root`'s `box_height`.
+    fn lines_height(lines: &[(f32, f32)]) -> f32 {
+        match (lines.first(), lines.last()) {
+            (Some(first), Some(last)) => last.1 - first.0,
+            _ => 0.0,
+        }
+    }
     use super::*;
     use crate::blitz_adapter;
     use std::ops::DerefMut;
@@ -5029,6 +6191,12 @@ mod tests {
         // 1 → second h2 on page 1.
         assert_eq!(h2_pages, vec![0, 1]);
     }
+
+    // ── `<thead>` repetition (table header band) ──────────────────
+    //
+    // Restores behaviour fulgur shipped in the v1 `Pageable`
+    // architecture (`TablePageable`, PR #14) and lost in the Phase 4
+    // migration to geometry-driven `Drawables`.
 
     /// fulgur-2map.5: directly exercise `fragment_block_subtree`'s
     /// `depth >= MAX_DOM_DEPTH` guard (pagination_layout.rs ~1539-1557).
@@ -5208,6 +6376,143 @@ mod tests {
         );
     }
 
+    /// After a forced break inside a container, the first child on the new
+    /// page re-anchors the page's Taffy origin. A `display: none` sibling
+    /// right after the break has no box — Taffy reports it at y=0 — so if it
+    /// takes the re-anchor, the next real child is placed at its unbroken
+    /// offset on the new page and, once that offset passes a page height,
+    /// drawn off the paper.
+    #[test]
+    fn boxless_sibling_after_forced_break_does_not_take_page_origin() {
+        let html = r#"<html><body style="margin:0"><section>
+              <div style="height:60px"></div>
+              <div style="height:0; break-after:page"></div>
+              <div style="display:none"><div style="height:20px"></div></div>
+              <div id="lead" style="height:10px"></div>
+            </section></body></html>"#;
+        let mut doc = parse(html, 600.0);
+        let styles = blitz_adapter::extract_column_style_table(&doc, &[]);
+        let table = super::run_pass_with_break_styles(doc.deref_mut(), 100.0_f32.as_px(), &styles);
+        let lead = find_by_id(&doc, "lead").expect("lead");
+        let placed: Vec<(u32, f32)> = table[&lead]
+            .fragments
+            .iter()
+            .map(|f| (f.page_index, f.y.to_f32()))
+            .collect();
+        assert_eq!(placed, vec![(1, 0.0)], "lead must open page 1");
+    }
+
+    /// A real zero-height box after the break does have a box, and so does
+    /// take the re-anchor: the next child keeps its offset from it (here the
+    /// 30px margin). Prince places the next child 30px down too.
+    #[test]
+    fn zero_height_box_after_forced_break_keeps_offset_to_next_sibling() {
+        let html = r#"<html><body style="margin:0"><section>
+              <div style="height:60px"></div>
+              <div style="height:0; break-after:page"></div>
+              <div style="height:0; margin-bottom:30px"></div>
+              <div id="lead" style="height:10px"></div>
+            </section></body></html>"#;
+        let mut doc = parse(html, 600.0);
+        let styles = blitz_adapter::extract_column_style_table(&doc, &[]);
+        let table = super::run_pass_with_break_styles(doc.deref_mut(), 100.0_f32.as_px(), &styles);
+        let lead = find_by_id(&doc, "lead").expect("lead");
+        let placed: Vec<(u32, f32)> = table[&lead]
+            .fragments
+            .iter()
+            .map(|f| (f.page_index, f.y.to_f32()))
+            .collect();
+        assert_eq!(placed, vec![(1, 30.0)], "lead keeps the 30px margin");
+    }
+
+    /// In a flex column or grid every item opens a new `RowState` row. A
+    /// zero-height forced break used to leave its page advance out of
+    /// `max_end_*`, so the next row restored the earlier page and the item
+    /// was drawn on top of the content before the break. Chrome places it
+    /// at the top of the next page.
+    #[test]
+    fn zero_height_break_in_flex_column_and_grid_advances_the_page() {
+        for container in ["display:flex; flex-direction:column", "display:grid"] {
+            let html = format!(
+                r#"<html><body style="margin:0"><div style="{container}">
+                  <div style="height:60px"></div>
+                  <div style="height:0; break-after:page"></div>
+                  <div id="lead" style="height:10px"></div>
+                </div></body></html>"#
+            );
+            let mut doc = parse(&html, 600.0);
+            let styles = blitz_adapter::extract_column_style_table(&doc, &[]);
+            let table =
+                super::run_pass_with_break_styles(doc.deref_mut(), 100.0_f32.as_px(), &styles);
+            let lead = find_by_id(&doc, "lead").expect("lead");
+            let placed: Vec<(u32, f32)> = table[&lead]
+                .fragments
+                .iter()
+                .map(|f| (f.page_index, f.y.to_f32()))
+                .collect();
+            assert_eq!(placed, vec![(1, 0.0)], "{container}: lead must open page 1");
+        }
+    }
+
+    /// `flow_items` drops whitespace text and abs/fixed children, keeps
+    /// zero-height boxes and floats as `Box`, and marks `display:none` as
+    /// `Marker`, in source order with the raw Taffy top and height.
+    #[test]
+    fn flow_items_filters_and_classifies_children() {
+        let doc = parse(
+            r#"<html><body style="margin:0"><div id="p">
+                  <div id="a" style="height:10px"></div>
+                  <div id="abs" style="position:absolute; height:5px"></div>
+                  <div id="fix" style="position:fixed; height:5px"></div>
+                  <div id="none" style="display:none"></div>
+                  <div id="zero" style="height:0"></div>
+                  <div id="fl" style="float:left; height:4px; width:4px"></div>
+                  <div id="b" style="height:20px"></div>
+                </div></body></html>"#,
+            600.0,
+        );
+        let id = |s| find_by_id(&doc, s).expect(s);
+        let got: Vec<(usize, FlowKind, f32, f32)> = flow_items(&doc, id("p"))
+            .into_iter()
+            .map(|i| (i.node, i.kind, i.top, i.height))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (id("a"), FlowKind::Box, 0.0, 10.0),
+                (id("none"), FlowKind::Marker, 0.0, 0.0),
+                (id("zero"), FlowKind::Box, 10.0, 0.0),
+                (id("fl"), FlowKind::Box, 10.0, 4.0),
+                // Raw Taffy: the block after the float sits below it, not
+                // beside it (the float layout issue in the walker plan).
+                (id("b"), FlowKind::Box, 14.0, 20.0),
+            ]
+        );
+    }
+
+    /// `flow_items` walks `layout_children`, so the anonymous block wrapping
+    /// inline-level siblings of a block is an item and its inline children
+    /// are not; `flow_items_of(node.children)` walks the DOM instead.
+    #[test]
+    fn flow_items_prefers_layout_children() {
+        let doc = parse(
+            r#"<html><body style="margin:0"><div id="p"><span id="s">x</span><div id="d" style="height:10px"></div></div></body></html>"#,
+            600.0,
+        );
+        let p = find_by_id(&doc, "p").unwrap();
+        let s = find_by_id(&doc, "s").unwrap();
+        let d = find_by_id(&doc, "d").unwrap();
+        let layout: Vec<usize> = flow_items(&doc, p).iter().map(|i| i.node).collect();
+        assert_eq!(layout.len(), 2);
+        assert_ne!(layout[0], s, "anonymous wrapper, not the span itself");
+        assert_eq!(layout[1], d);
+        let dom: Vec<usize> = flow_items_of(&doc, &doc.get_node(p).unwrap().children)
+            .iter()
+            .map(|i| i.node)
+            .collect();
+        assert_eq!(dom, vec![s, d]);
+    }
+
     /// Find the first element node carrying `id="<id>"`.
     fn find_by_id(doc: &blitz_dom::BaseDocument, id: &str) -> Option<usize> {
         fn walk(doc: &blitz_dom::BaseDocument, node_id: usize, target: &str) -> Option<usize> {
@@ -5274,7 +6579,11 @@ mod tests {
         assert_eq!(metadata.header_cell_ids, vec![h1, h1b]);
         assert!(metadata.body_cell_ids.contains(&h2));
         assert!(metadata.body_cell_ids.contains(&b1));
-        assert!(metadata.body_cell_ids.contains(&foot));
+        // StudioMaak fork: upstream leaves `<tfoot>` in the body, since it
+        // repeats headers only. Here the footer is its own repeating band, so
+        // the cell is collected there instead.
+        assert!(metadata.footer_cell_ids.contains(&foot));
+        assert!(!metadata.body_cell_ids.contains(&foot));
         assert!((metadata.body_origin_px - body_y).abs() < 0.5);
         assert!((metadata.band_height_px - body_y).abs() < 0.5);
     }
@@ -6093,6 +7402,7 @@ mod tests {
             y: 10.0_f32.as_px(),
             width: 50.0_f32.as_px(),
             height: 20.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         template.entry(8).or_default().fragments.push(Fragment {
             page_index: 0,
@@ -6100,6 +7410,7 @@ mod tests {
             y: 12.0_f32.as_px(),
             width: 30.0_f32.as_px(),
             height: 10.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         let table_pages = [(0, 10.0), (1, 0.0)];
         let mut first = PaginationGeometryTable::new();
@@ -6206,9 +7517,21 @@ mod tests {
         let html = r#"<html><body><div style="height: 4000px"></div></body></html>"#;
         let mut doc = parse(html, 600.0);
         let table = run_pass(&mut doc, 800.0);
+        // body keeps its default 8px margin, so body's origin — and with it
+        // page 0's usable height — is 8px down: page 0 shows 792px of the
+        // band, then 800px per page. 792 + 800x4 + 8 = 4000, so six pages
+        // carry the whole band and nothing is drawn past a page bottom.
+        //
+        // This asserted 5 until defect 7 was fixed. Five pages x 800px also
+        // sums to 4000, but only because page 0's slice was measured from the
+        // full page height while `render_v2` shifts page 0 down by the body
+        // offset — so its last 8px landed below the page bottom. The count
+        // here is arithmetic, not a magic number: what the test is really
+        // pinning is that a sub-cap childless band renders fully rather than
+        // collapsing to one page (the `collapse_childless` DoS guard).
         assert_eq!(
             implied_page_count(&table),
-            5,
+            6,
             "a sub-cap childless band must render fully, not collapse",
         );
     }
@@ -6609,6 +7932,95 @@ h2 { string-set: chapter-title content(text); }
         );
     }
 
+    /// Upstream PR #755: `gcpm::parser::parse_gcpm` rewrites
+    /// `position: running(name)` to `display: none` in its `cleaned_css`
+    /// output (the real DOM copy must not also paint in normal flow —
+    /// only its `@page` margin-box copy should). When the running element
+    /// is nested inside a `position: absolute` ancestor (the common
+    /// "absolute + invisible wrapper" header/footer idiom), its
+    /// now-zero-size Taffy box used to fall through
+    /// `record_subtree_fragments_at_offset`'s height gate
+    /// (`h_for_paging > 0.0`) with no running-element carve-out — unlike
+    /// `fragment_pagination_root`'s in-flow body walk, which records a
+    /// zero-height marker for running children unconditionally. The
+    /// element's NodeId never reached `geometry`, so
+    /// `collect_running_element_states` silently produced nothing and the
+    /// margin box rendered empty.
+    #[test]
+    fn running_element_nested_in_absolute_subtree_lands_in_geometry_when_display_none() {
+        use crate::blitz_adapter;
+        use crate::gcpm::parser::parse_gcpm;
+        use std::ops::DerefMut;
+        use std::sync::Arc;
+
+        let css = r#"
+            @page { @top-center { content: element(top-center); } }
+            .absolute { position: absolute; }
+            .invisible { visibility: hidden; }
+            #top-center { position: running(top-center); }
+        "#;
+        let gcpm = parse_gcpm(css);
+        assert!(
+            gcpm.cleaned_css.contains("display: none"),
+            "sanity: parse_gcpm must rewrite position:running to display:none \
+             in cleaned_css; got {:?}",
+            gcpm.cleaned_css
+        );
+
+        let html = r#"<!DOCTYPE html>
+<html><body>
+  <div class="absolute invisible">
+    <div id="top-center">HEADER</div>
+  </div>
+  <p>Body content.</p>
+</body></html>"#;
+
+        let fonts: Vec<Arc<Vec<u8>>> = Vec::new();
+        let mut doc = blitz_adapter::parse(html, 600.0, &fonts);
+        let pass_ctx = blitz_adapter::PassContext { font_data: &fonts };
+
+        // Mirrors `Engine::layout_to_drawables`: cleaned_css (the
+        // display:none rewrite) is injected via `InjectCssPass` — this is
+        // exactly what happens for AssetBundle / `--css`-sourced CSS.
+        let inject = blitz_adapter::InjectCssPass {
+            css: gcpm.cleaned_css.clone(),
+        };
+        blitz_adapter::apply_single_pass(&inject, &mut doc, &pass_ctx);
+
+        let running_pass = blitz_adapter::RunningElementPass::new(gcpm.running_mappings.clone());
+        blitz_adapter::apply_single_pass(&running_pass, &mut doc, &pass_ctx);
+        let store = running_pass.into_running_store();
+
+        blitz_adapter::resolve(&mut doc);
+
+        let mut geometry = PaginationGeometryTable::new();
+        append_position_absolute_body_direct_fragments(
+            &mut geometry,
+            doc.deref_mut(),
+            1,
+            600.0,
+            800.0,
+            Some(&store),
+        );
+
+        let found = geometry
+            .keys()
+            .any(|&node_id| store.instance_for_node(node_id).is_some());
+        assert!(
+            found,
+            "running element nested in a position:absolute subtree must land \
+             in geometry even when display:none collapses its layout box; \
+             geometry keys={:?}",
+            geometry.keys().collect::<Vec<_>>()
+        );
+
+        let states = collect_running_element_states(&geometry, &store);
+        let entry = states[0]
+            .get("top-center")
+            .expect("top-center running instance must be recorded for page 0");
+        assert_eq!(entry.instance_ids.len(), 1);
+    }
+
     /// fulgur-6tco: synthesize a geometry table + string_set_by_node
     /// map and verify `collect_string_set_states` produces the expected
     /// per-page `(start, first, last)` shape.
@@ -6626,6 +8038,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         geom.entry(20).or_default().fragments.push(Fragment {
             page_index: 0,
@@ -6633,6 +8046,7 @@ h2 { string-set: chapter-title content(text); }
             y: 50.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         geom.entry(30).or_default().fragments.push(Fragment {
             page_index: 1,
@@ -6640,6 +8054,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
 
         let mut markers: BTreeMap<usize, Vec<(String, String)>> = BTreeMap::new();
@@ -6684,6 +8099,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 800.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         geom.entry(42).or_default().fragments.push(Fragment {
             page_index: 1,
@@ -6691,6 +8107,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 200.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
 
         let mut markers: BTreeMap<usize, Vec<(String, String)>> = BTreeMap::new();
@@ -7093,6 +8510,208 @@ h2 { string-set: chapter-title content(text); }
         );
     }
 
+    // ---------------------------------------------------------------
+    // paperworx repro 12: an absolute nested inside `position: static`
+    // boxes still has the initial containing block (the page area) as
+    // its containing block — CSS 2.1 §10.1.
+    // ---------------------------------------------------------------
+
+    /// Run the fragmenter and then the absolute pass, the way
+    /// `Engine::render` does, and return the geometry of the unique node
+    /// sized `w × h`.
+    fn nested_abs_fragments(html: &str, w: f32, h: f32) -> Vec<Fragment> {
+        let mut doc = parse(html, 600.0);
+        let mut geom = run_pass(doc.deref_mut(), 800.0);
+        super::append_position_absolute_body_direct_fragments(
+            &mut geom,
+            doc.deref_mut(),
+            1,
+            600.0,
+            800.0,
+            None,
+        );
+        let mut found: Vec<Fragment> = Vec::new();
+        for g in geom.values() {
+            if g.fragments
+                .iter()
+                .any(|f| (f.width.to_f32() - w).abs() < 0.5 && (f.height.to_f32() - h).abs() < 0.5)
+            {
+                found = g.fragments.clone();
+            }
+        }
+        found
+    }
+
+    /// `bottom: 0` inside an unstyled 200px-tall wrapper must resolve
+    /// against the 800px page area (y = 800 − 30 = 770), not against the
+    /// wrapper (which would give y = 200 − 30 = 170).
+    #[test]
+    fn nested_absolute_bottom_resolves_against_the_page_area() {
+        let html = r#"
+            <html><body style="margin:0">
+              <section style="height:200px">
+                <div style="position:absolute; bottom:0; left:0; width:50px; height:30px"></div>
+              </section>
+            </body></html>
+        "#;
+        let frags = nested_abs_fragments(html, 50.0, 30.0);
+        assert_eq!(
+            frags.len(),
+            1,
+            "expected exactly one fragment, got {frags:?}"
+        );
+        let y = frags[0].y.to_f32();
+        assert!(
+            (y - 770.0).abs() < 1.0,
+            "nested `bottom: 0` must resolve against the page area (y=770), \
+             not the 200px wrapper (y=170); got {y}",
+        );
+    }
+
+    /// The same on the inline axis: `left: 0` inside a wrapper indented
+    /// 120px must land at x = 0, not at x = 120.
+    #[test]
+    fn nested_absolute_left_resolves_against_the_page_area() {
+        let html = r#"
+            <html><body style="margin:0">
+              <section style="margin-left:120px; width:200px">
+                <div style="position:absolute; left:0; top:100px; width:50px; height:30px"></div>
+              </section>
+            </body></html>
+        "#;
+        let frags = nested_abs_fragments(html, 50.0, 30.0);
+        assert_eq!(
+            frags.len(),
+            1,
+            "expected exactly one fragment, got {frags:?}"
+        );
+        let (x, y) = (frags[0].x.to_f32(), frags[0].y.to_f32());
+        assert!(
+            x.abs() < 1.0 && (y - 100.0).abs() < 1.0,
+            "nested `left: 0; top: 100px` must resolve against the page area \
+             ((0, 100)), not the indented wrapper ((120, 100)); got ({x}, {y})",
+        );
+    }
+
+    /// Nesting depth is irrelevant — every ancestor is still `static`.
+    #[test]
+    fn deeply_nested_absolute_resolves_against_the_page_area() {
+        let html = r#"
+            <html><body style="margin:0">
+              <section><section><section style="height:200px">
+                <div style="position:absolute; bottom:0; left:0; width:50px; height:30px"></div>
+              </section></section></section>
+            </body></html>
+        "#;
+        let frags = nested_abs_fragments(html, 50.0, 30.0);
+        assert_eq!(
+            frags.len(),
+            1,
+            "expected exactly one fragment, got {frags:?}"
+        );
+        let y = frags[0].y.to_f32();
+        assert!(
+            (y - 770.0).abs() < 1.0,
+            "three static wrappers must not change the containing block; got {y}",
+        );
+    }
+
+    /// A `position: relative` wrapper *is* a containing block, so Taffy's
+    /// parent-relative placement is the CSS answer and must survive.
+    #[test]
+    fn a_relative_wrapper_stays_the_containing_block() {
+        let html = r#"
+            <html><body style="margin:0">
+              <section style="position:relative; height:200px">
+                <div style="position:absolute; bottom:0; left:0; width:50px; height:30px"></div>
+              </section>
+            </body></html>
+        "#;
+        let frags = nested_abs_fragments(html, 50.0, 30.0);
+        assert_eq!(
+            frags.len(),
+            1,
+            "expected exactly one fragment, got {frags:?}"
+        );
+        let y = frags[0].y.to_f32();
+        assert!(
+            (y - 170.0).abs() < 1.0,
+            "a relative wrapper is the containing block: `bottom: 0` in a 200px \
+             box is y=170, not the page area's 770; got {y}",
+        );
+    }
+
+    /// With both axes `auto` the used position *is* the static position,
+    /// which the in-flow fragmenter already recorded. The absolute pass
+    /// must leave it alone.
+    #[test]
+    fn a_nested_absolute_without_insets_keeps_its_static_position() {
+        let html = r#"
+            <html><body style="margin:0">
+              <section><div style="height:100px"></div>
+                <div style="position:absolute; width:50px; height:30px"></div>
+              </section>
+            </body></html>
+        "#;
+        let frags = nested_abs_fragments(html, 50.0, 30.0);
+        assert_eq!(
+            frags.len(),
+            1,
+            "expected exactly one fragment, got {frags:?}"
+        );
+        let y = frags[0].y.to_f32();
+        assert!(
+            (y - 100.0).abs() < 1.0,
+            "an inset-less absolute keeps its static position (y=100); got {y}",
+        );
+    }
+
+    /// `record_subtree_descendants` has no out-of-flow filter, so it
+    /// already recorded the whole absolute subtree at Taffy's location.
+    /// `clear_subtree_fragments` must drop those before the pass rewrites
+    /// them — otherwise every node in the subtree paints twice.
+    #[test]
+    fn nested_absolute_descendants_are_not_recorded_twice() {
+        let html = r#"
+            <html><body style="margin:0">
+              <section style="height:200px">
+                <div style="position:absolute; bottom:0; left:0; width:50px; height:30px">
+                  <div style="width:40px; height:20px"></div>
+                </div>
+              </section>
+            </body></html>
+        "#;
+        let mut doc = parse(html, 600.0);
+        let mut geom = run_pass(doc.deref_mut(), 800.0);
+        super::append_position_absolute_body_direct_fragments(
+            &mut geom,
+            doc.deref_mut(),
+            1,
+            600.0,
+            800.0,
+            None,
+        );
+        for (id, g) in &geom {
+            assert!(
+                g.fragments.len() <= 1,
+                "node {id} has {} fragments on a single page: {:?}",
+                g.fragments.len(),
+                g.fragments,
+            );
+        }
+        // The 40×20 inner div rides along at its parent's corrected origin.
+        let inner = geom
+            .values()
+            .flat_map(|g| g.fragments.iter())
+            .find(|f| (f.width.to_f32() - 40.0).abs() < 0.5)
+            .expect("inner div must keep a fragment");
+        let y = inner.y.to_f32();
+        assert!(
+            (y - 770.0).abs() < 1.0,
+            "the absolute's descendants must move with it; got {y}",
+        );
+    }
+
     /// fulgur-z4zc: a body-direct `position:absolute` subtree whose
     /// viewport-CB y range crosses page boundaries must emit geometry on
     /// every intersected page. The main fragmenter skips absolute OOF
@@ -7431,6 +9050,7 @@ h2 { string-set: chapter-title content(text); }
             3,
             true,
             &mut 0,
+            None,
         );
 
         let pages: Vec<u32> = geom
@@ -7507,10 +9127,11 @@ h2 { string-set: chapter-title content(text); }
     /// `layout.location.y`. Pre-fix, `fragment_block_subtree`
     /// advanced `cursor_y` after each child via `cursor_y += child_h`,
     /// so card 2 (Taffy y=0) was recorded at y=200 (= card 1's
-    /// height) in geometry. Post-fix the loop reads
-    /// `child_page_y = page_start_y + (this_top_in_parent - page_taffy_origin)`
-    /// directly from Taffy, and updates `cursor_y` only as a row's
-    /// max bottom for break / overflow checks.
+    /// height) in geometry. Post-fix the loop places each child from
+    /// its Taffy top (today `PrevBox::place`: the previous box's end
+    /// plus the Taffy gap, which is negative for a cell beside it), and
+    /// updates `cursor_y` only as a row's max bottom for break /
+    /// overflow checks.
     #[test]
     fn fragment_block_subtree_grid_parallel_siblings_share_page_y() {
         // Two cells in a 2-column grid row, each 100px tall and
@@ -8238,6 +9859,10 @@ h2 { string-set: chapter-title content(text); }
     /// lands far past where the paragraph actually ended instead of
     /// immediately after it.
     ///
+    /// (`page_taffy_origin` has since been replaced by `PrevBox`, which
+    /// is set from the paragraph itself and cannot go stale this way.
+    /// The shape stays as a guard; the test keeps its historical name.)
+    ///
     /// Fixture: A (90px) pushes `cursor_y` to 90 on a 100px strip, then
     /// a narrow multi-line `<p>` (one word per line, comfortably under
     /// 100px total) doesn't fit the remaining 10px — triggering
@@ -8373,25 +9998,30 @@ h2 { string-set: chapter-title content(text); }
     /// CodeRabbit review on PR #741 (fulgur-2s7p.1 follow-up): when the
     /// new inline-root split branch's multi-line `<p>` is a grid/flex
     /// row's FIRST cell and crosses a page boundary, it never set
-    /// `origin_pending_same_row` / `row_state.crossed_by_recursion`
+    /// `row_state.crossed_by_recursion`
     /// (the same-row co-split bookkeeping the recursion branch already
     /// has, fulgur-ysms). Later cells in the same row then never
     /// restored to the row-start state — they landed only on the page
     /// the paragraph's tail ended up on, losing their earlier-page row
     /// content entirely.
     ///
-    /// Fixture: 3-column grid row on a 100px strip, 70px into the page
-    /// (matches the sibling `grid_row_recursive_cells_cosplit_across_page_boundary`
-    /// fixture's numbers). Column 1 is a narrow multi-line `<p>` (one
-    /// word per line) tall enough to cross the page boundary — as the
-    /// row's first cell, `cursor_y == page_start_y` so split-before
-    /// doesn't fire and the split runs in place. Columns 2 and 3 must
-    /// still land on page 0 at the row-local y (70).
+    /// Fixture: 3-column grid row on a 100px strip, 50px into the page.
+    /// Column 1 is a narrow multi-line `<p>` (one word per line, 20px
+    /// lines) tall enough to cross the page boundary — as the row's first
+    /// cell, `cursor_y == page_start_y` so split-before doesn't fire and
+    /// the split runs in place. Columns 2 and 3 must still land on page 0
+    /// at the row-local y (50).
+    ///
+    /// The grid used to sit 70px in, leaving room for one line. Orphans
+    /// are 2, so no break is allowed there and the whole grid moves to the
+    /// next page (Chrome 157 does the same); fulgur drew the second line
+    /// past the page bottom. 50px leaves room for the two lines a split
+    /// needs, where Chrome, Prince and fulgur all break after line two.
     #[test]
     fn grid_row_multiline_paragraph_cosplits_with_later_row_siblings() {
         let html = r#"
             <html><body style="margin: 0; padding: 0; font-size: 12px">
-              <div style="height: 70px"></div>
+              <div style="height: 50px"></div>
               <div style="display: grid; grid-template-columns: 60px 60px 60px; width: 180px;">
                 <p id="col_p" style="margin:0; padding:0; line-height:20px; width:20px">one two three four five</p>
                 <div id="col_b" style="height: 10px; width: 60px"></div>
@@ -8431,8 +10061,8 @@ h2 { string-set: chapter-title content(text); }
                     )
                 });
             assert!(
-                (page0.y.to_f32() - 70.0).abs() < 1.0,
-                "{id} must land at the row-local y=70 on page 0: page0={page0:?}"
+                (page0.y.to_f32() - 50.0).abs() < 1.0,
+                "{id} must land at the row-local y=50 on page 0: page0={page0:?}"
             );
         }
     }
@@ -8600,7 +10230,8 @@ h2 { string-set: chapter-title content(text); }
     ///
     /// Fixture: 2-column grid row. Column A (60px) establishes the
     /// row's true bottom. Column B is a short 2-line `<p>` with
-    /// `break-after: page` whose own bottom is well under 60. The
+    /// `break-after: page` whose own bottom is well under 60
+    /// (`align-self: start`, so the row does not stretch its box). The
     /// grid's own parent fragment on page 0 — closed by column B's
     /// `break-after: page` — must span the row's true height (60), not
     /// column B's shorter one.
@@ -8610,7 +10241,7 @@ h2 { string-set: chapter-title content(text); }
             <html><body style="margin: 0; padding: 0; font-size: 12px">
               <div id="grid" style="display: grid; grid-template-columns: 60px 60px; width: 120px;">
                 <div id="col_a" style="height: 60px; width: 60px"></div>
-                <p id="col_b" style="margin:0; padding:0; line-height:10px; width:20px; break-after:page">one two</p>
+                <p id="col_b" style="margin:0; padding:0; line-height:10px; width:20px; align-self:start; break-after:page">one two</p>
               </div>
             </body></html>
         "#;
@@ -8778,21 +10409,31 @@ h2 { string-set: chapter-title content(text); }
         );
     }
 
-    /// Devin Review on PR #285 (fulgur-a36m Phase 3.1.5b):
-    /// `fragment_block_subtree` had `break-before: page` firing BEFORE
-    /// the inter-child gap was folded into `cursor_y`, so the gap was
-    /// re-applied AFTER the break-before reset — placing the child at
-    /// `y=gap` on the new page instead of `y=0`. The body-level
-    /// `fragment_pagination_root` had the correct ordering. This test
-    /// pins B's y-coordinate on the new page and would catch the
-    /// pre-fix value (gap≈20, was 26.6 in CSS px after Stylo's pt→px).
+    /// The nested counterpart of
+    /// `body_level_break_before_preserves_own_top_margin_on_new_page`: a
+    /// forced break taken inside `fragment_block_subtree` keeps the breaking
+    /// child's own block-start margin on the new page (css-break-3 §5.4,
+    /// paperworx repro 11), and applies it exactly once.
     ///
-    /// Setup: outer wrapper triggers recursion via
-    /// `has_forced_break_below`. Inside, A (h=100) at y=0 and B
-    /// (h=100) at y=120 with `break-before: page`. The `margin-top:
-    /// 20px` on B creates a 20px gap that the bug would leak through.
+    /// Setup: outer wrapper triggers recursion via `has_forced_break_below`.
+    /// Inside, A (h=100) at y=0 and B (h=100) at y=120 with `break-before:
+    /// page`. B's `margin-top: 20px` is the whole of the 20px inter-child
+    /// gap, so the expected y on the new page is **20**. Two neighbouring
+    /// wrong answers are what this pins:
+    ///
+    /// - **y=0** — the pre-repro-11 behaviour, which truncated the margin
+    ///   after the break as well as before it.
+    /// - **y=40** — Devin Review on PR #285 (fulgur-a36m Phase 3.1.5b):
+    ///   `break-before: page` fired BEFORE the inter-child gap was folded
+    ///   into `cursor_y`, so the gap was re-applied after the reset. With the
+    ///   margin now retained deliberately, double application shows up as
+    ///   twice the margin rather than as a leak from zero.
+    ///
+    /// Verified against WeasyPrint 69 on the equivalent A4 document, which
+    /// puts B's first baseline 5.29mm (= 20px = 15pt) below where it lands
+    /// with `margin-top: 0` — 28.81mm against 23.52mm from the page top.
     #[test]
-    fn fragment_block_subtree_break_before_after_gap_places_child_at_y_zero() {
+    fn fragment_block_subtree_break_before_keeps_the_childs_own_top_margin() {
         let html = r#"
             <html><body style="margin: 0; padding: 0">
               <div id="outer" style="margin: 0; padding: 0">
@@ -8807,9 +10448,8 @@ h2 { string-set: chapter-title content(text); }
 
         // Find every fragment with height ≈ 100 on page 1; B is the
         // only such fragment (outer's page-1 fragment height is the
-        // total parent strip, which equals 100 after the fix because
-        // only B sits on page 1; outer's page-0 fragment carries
-        // A + gap = 120; A is on page 0).
+        // total parent strip, which equals 120 = margin + B; outer's
+        // page-0 fragment carries A alone; A is on page 0).
         let b_on_page1: Vec<&Fragment> = geom
             .values()
             .flat_map(|g| g.fragments.iter())
@@ -8822,30 +10462,42 @@ h2 { string-set: chapter-title content(text); }
         for f in &b_on_page1 {
             let fy = f.y.to_f32();
             assert!(
-                fy.abs() < 0.5,
-                "B should land at y=0 on the new page (forced break discards \
-                 the inter-child gap), but got y={fy} (gap leaked through \
-                 break-before — see Devin Review on PR #285). frag={f:?}",
+                (fy - 20.0).abs() < 0.5,
+                "B keeps its own 20px top margin across the forced break \
+                 (css-break-3 §5.4 preserves margins after the break), but \
+                 got y={fy} — 0 means the margin was truncated, 40 means the \
+                 gap was applied twice (Devin Review on PR #285). frag={f:?}",
             );
         }
     }
 
+    /// A body-level forced break keeps the breaking child's own block-start
+    /// margin on the new page.
+    ///
+    /// The fixture is the one `25cac58a` shipped with, restored: `20f77475`
+    /// narrowed both it and the code to a `page_filling_break_child`
+    /// heuristic (child ≥ 90% of the page height, gap + child ≤ one page),
+    /// because retaining the whole inter-child *gap* over-preserved a
+    /// preceding sibling's `margin-bottom`. Repro 11 replaced the gap with
+    /// the child's own collapsed top margin, which never carried the
+    /// preceding margin in the first place, so the heuristic — and the
+    /// fixture shrunk to fit it — are gone.
     #[test]
     fn body_level_break_before_preserves_own_top_margin_on_new_page() {
         let html = r#"
             <html><body style="margin: 0; padding: 0">
-              <div style="height: 40px; margin: 0"></div>
-              <div style="height: 90px; margin-top: 10px; break-before: page"></div>
+              <div style="height: 100px; margin: 0"></div>
+              <div style="height: 100px; margin-top: 20px; break-before: page"></div>
             </body></html>
         "#;
         let mut doc = parse(html, 600.0);
         let table = blitz_adapter::extract_column_style_table(&doc, &[]);
-        let geom = super::run_pass_with_break_styles(doc.deref_mut(), 100.0_f32.as_px(), &table);
+        let geom = super::run_pass_with_break_styles(doc.deref_mut(), 800.0_f32.as_px(), &table);
 
         let second_on_page1: Vec<&Fragment> = geom
             .values()
             .flat_map(|g| g.fragments.iter())
-            .filter(|f| f.page_index == 1 && (f.height.to_f32() - 90.0).abs() < 0.5)
+            .filter(|f| f.page_index == 1 && (f.height.to_f32() - 100.0).abs() < 0.5)
             .collect();
         assert_eq!(
             second_on_page1.len(),
@@ -8853,7 +10505,7 @@ h2 { string-set: chapter-title content(text); }
             "expected only the second child on page 1, geom={geom:?}"
         );
         assert!(
-            (second_on_page1[0].y.to_f32() - 10.0).abs() < 0.5,
+            (second_on_page1[0].y.to_f32() - 20.0).abs() < 0.5,
             "body-level break-before should keep the element's own top margin on the new page; geom={geom:?}"
         );
     }
@@ -8873,6 +10525,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 1.0_f32.as_px(),
             height: 1.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         assert_eq!(super::implied_page_count(&geom), 3);
     }
@@ -8889,9 +10542,16 @@ h2 { string-set: chapter-title content(text); }
         // 225 > 200), leaving 1 line in the tail — widow violated.
         let lines = vec![(0.0, 75.0), (75.0, 150.0), (150.0, 225.0)];
         let (new_page, new_cursor, emitted) = super::fragment_inline_root(
-            &mut geom, /*child_id=*/ 1, /*paragraph_x=*/ 0.0, /*width=*/ 100.0,
-            /*initial_cursor_y=*/ 0.0, /*initial_page_index=*/ 0,
-            /*page_height_px=*/ 200.0, &lines,
+            &mut geom,
+            /*child_id=*/ 1,
+            /*paragraph_x=*/ 0.0,
+            /*width=*/ 100.0,
+            /*initial_cursor_y=*/ 0.0,
+            /*initial_page_index=*/ 0,
+            /*page_height_px=*/ 200.0,
+            &lines,
+            super::BlockInsets::default(),
+            lines_height(&lines),
         );
         assert_eq!(emitted, 1, "widow violation → single oversized fragment");
         assert_eq!(new_page, 0);
@@ -8914,8 +10574,18 @@ h2 { string-set: chapter-title content(text); }
         // Page strip = 200 → natural split at line 2 (bottom 225 > 200).
         // first_size = 2 ≥ orphans, remaining_size = 2 ≥ widows. Split OK.
         let lines = vec![(0.0, 75.0), (75.0, 150.0), (150.0, 225.0), (225.0, 300.0)];
-        let (new_page, new_cursor, emitted) =
-            super::fragment_inline_root(&mut geom, 1, 0.0, 100.0, 0.0, 0, 200.0, &lines);
+        let (new_page, new_cursor, emitted) = super::fragment_inline_root(
+            &mut geom,
+            1,
+            0.0,
+            100.0,
+            0.0,
+            0,
+            200.0,
+            &lines,
+            super::BlockInsets::default(),
+            lines_height(&lines),
+        );
         assert_eq!(emitted, 2, "valid split → 2 fragments");
         assert_eq!(new_page, 1);
         let frags = &geom.get(&1).unwrap().fragments;
@@ -8941,8 +10611,18 @@ h2 { string-set: chapter-title content(text); }
         // Page strip = 100 → natural split at line 1 (bottom 150 > 100).
         // first_size = 1 < orphans=2. Don't split.
         let lines = vec![(0.0, 75.0), (75.0, 150.0), (150.0, 225.0)];
-        let (new_page, _new_cursor, emitted) =
-            super::fragment_inline_root(&mut geom, 1, 0.0, 100.0, 0.0, 0, 100.0, &lines);
+        let (new_page, _new_cursor, emitted) = super::fragment_inline_root(
+            &mut geom,
+            1,
+            0.0,
+            100.0,
+            0.0,
+            0,
+            100.0,
+            &lines,
+            super::BlockInsets::default(),
+            lines_height(&lines),
+        );
         assert_eq!(emitted, 1, "orphan violation → single oversized fragment");
         assert_eq!(new_page, 0);
         let frags = &geom.get(&1).unwrap().fragments;
@@ -9212,6 +10892,34 @@ h2 { string-set: chapter-title content(text); }
         assert!(
             max_page.is_some_and(|p| p >= 2),
             "abs div at top:1600px with 800px pages should land on page 2; max_page={max_page:?}"
+        );
+    }
+
+    #[test]
+    fn flow_rows_groups_parallel_boxes_and_skips_markers() {
+        let item = |kind, top: f32, height: f32| super::FlowItem {
+            node: 0,
+            kind,
+            top,
+            height,
+        };
+        let b = super::FlowKind::Box;
+        let m = super::FlowKind::Marker;
+        let items = [
+            item(b, 0.0, 40.0),
+            // Box-less: Taffy reports it at y=0, but it is in no row.
+            item(m, 0.0, 0.0),
+            // Shorter cell beside the first one.
+            item(b, 0.0, 20.0),
+            // Starts where the tallest cell of row 0 ends.
+            item(b, 40.0, 10.0),
+            // A zero-height box at the row's bottom edge opens its own row.
+            item(b, 50.0, 0.0),
+            item(b, 50.0, f32::INFINITY),
+        ];
+        assert_eq!(
+            super::flow_rows(&items),
+            vec![Some(0), None, Some(0), Some(1), Some(2), Some(3)]
         );
     }
 
@@ -9557,6 +11265,7 @@ h2 { string-set: chapter-title content(text); }
             1,
             false,
             &mut 0,
+            None,
         );
         assert!(
             !geom.contains_key(&fixed_id),
@@ -9594,6 +11303,7 @@ h2 { string-set: chapter-title content(text); }
             1,
             false,
             &mut 0,
+            None,
         );
         assert!(
             geom.contains_key(&nested_id),
@@ -9894,6 +11604,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         assert!(!geom.is_split());
     }
@@ -9908,6 +11619,7 @@ h2 { string-set: chapter-title content(text); }
                 y: 0.0_f32.as_px(),
                 width: 100.0_f32.as_px(),
                 height: 50.0_f32.as_px(),
+                part: BoxPart::WHOLE,
             });
         }
         assert!(geom.is_split());
@@ -9926,6 +11638,7 @@ h2 { string-set: chapter-title content(text); }
                 y: 0.0_f32.as_px(),
                 width: 100.0_f32.as_px(),
                 height: 50.0_f32.as_px(),
+                part: BoxPart::WHOLE,
             });
         }
         assert!(
@@ -9954,6 +11667,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         let mut ops: BTreeMap<usize, Vec<crate::gcpm::CounterOp>> = BTreeMap::new();
         ops.insert(
@@ -9978,6 +11692,7 @@ h2 { string-set: chapter-title content(text); }
                 y: 0.0_f32.as_px(),
                 width: 100.0_f32.as_px(),
                 height: 50.0_f32.as_px(),
+                part: BoxPart::WHOLE,
             });
         }
         let mut ops: BTreeMap<usize, Vec<crate::gcpm::CounterOp>> = BTreeMap::new();
@@ -10009,6 +11724,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         let mut ops: BTreeMap<usize, Vec<crate::gcpm::CounterOp>> = BTreeMap::new();
         ops.insert(
@@ -10038,6 +11754,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         geom.entry(20).or_default().fragments.push(Fragment {
             page_index: 1,
@@ -10045,6 +11762,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         let mut ops: BTreeMap<usize, Vec<crate::gcpm::CounterOp>> = BTreeMap::new();
         ops.insert(
@@ -10069,6 +11787,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         let ops: BTreeMap<usize, Vec<crate::gcpm::CounterOp>> = BTreeMap::new();
         let states = collect_counter_states(&geom, &ops);
@@ -10084,8 +11803,18 @@ h2 { string-set: chapter-title content(text); }
     #[test]
     fn fragment_inline_root_empty_line_metrics_returns_early() {
         let mut geom = PaginationGeometryTable::new();
-        let (new_page, new_cursor, emitted) =
-            super::fragment_inline_root(&mut geom, 1, 0.0, 100.0, 42.0, 3, 800.0, &[]);
+        let (new_page, new_cursor, emitted) = super::fragment_inline_root(
+            &mut geom,
+            1,
+            0.0,
+            100.0,
+            42.0,
+            3,
+            800.0,
+            &[],
+            super::BlockInsets::default(),
+            0.0,
+        );
         assert_eq!(emitted, 0, "empty metrics → no fragments emitted");
         assert_eq!(new_page, 3, "page unchanged");
         assert!(
@@ -10096,6 +11825,135 @@ h2 { string-set: chapter-title content(text); }
             geom.is_empty(),
             "empty metrics must not create a geometry entry"
         );
+    }
+
+    fn uniform_lines(n: usize, h: f32) -> Vec<(f32, f32)> {
+        (0..n).map(|i| (i as f32 * h, (i + 1) as f32 * h)).collect()
+    }
+
+    fn assert_px(actual: f32, expected: f32, what: &str) {
+        assert!(
+            (actual - expected).abs() < 0.01,
+            "{what}: {actual} != {expected}"
+        );
+    }
+
+    /// Without insets the recorded parts cover the lines contiguously, the
+    /// first fragment has only the start edge and the last only the end edge.
+    #[test]
+    fn fragment_inline_root_records_contiguous_line_slices() {
+        // 8 lines of 20px, 100px page: line 5 would end at 120 > 100, and
+        // 5 lines before / 3 after satisfy orphans and widows.
+        let lines = uniform_lines(8, 20.0);
+        let mut geom = PaginationGeometryTable::new();
+        let (page, cursor, emitted) = super::fragment_inline_root(
+            &mut geom,
+            1,
+            0.0,
+            100.0,
+            0.0,
+            0,
+            100.0,
+            &lines,
+            super::BlockInsets::default(),
+            lines_height(&lines),
+        );
+        assert_eq!((page, emitted), (1, 2));
+        let frags = &geom.get(&1).unwrap().fragments;
+        assert_eq!(frags.len(), 2);
+        assert_eq!(
+            frags[0].part,
+            BoxPart {
+                start_edge: true,
+                end_edge: false,
+                lines: Some(LineSlice { start: 0, end: 5 }),
+            }
+        );
+        assert_eq!(
+            frags[1].part,
+            BoxPart {
+                start_edge: false,
+                end_edge: true,
+                lines: Some(LineSlice { start: 5, end: 8 }),
+            }
+        );
+        assert_px(frags[0].height.to_f32(), 100.0, "first height");
+        assert_px(frags[1].height.to_f32(), 60.0, "last height");
+        assert_px(cursor, 60.0, "cursor");
+    }
+
+    /// The top inset counts in the first fragment only and reduces how many
+    /// lines fit; the bottom inset counts in the last fragment only.
+    #[test]
+    fn fragment_inline_root_insets_count_at_the_edges_only() {
+        // 8 lines of 20px, 100px page, top inset 16: line 4 would end at
+        // 16 + 100 = 116 > 100, so the first fragment holds lines 0..4
+        // (16 + 80 = 96). The rest (4 lines) starts at y 0 on page 1:
+        // 80 + bottom inset 10 = 90.
+        let lines = uniform_lines(8, 20.0);
+        let mut geom = PaginationGeometryTable::new();
+        let (page, cursor, emitted) = super::fragment_inline_root(
+            &mut geom,
+            1,
+            0.0,
+            100.0,
+            0.0,
+            0,
+            100.0,
+            &lines,
+            super::BlockInsets {
+                top: 16.0,
+                bottom: 10.0,
+            },
+            lines_height(&lines) + 16.0 + 10.0,
+        );
+        assert_eq!((page, emitted), (1, 2));
+        let frags = &geom.get(&1).unwrap().fragments;
+        assert_eq!(
+            frags[0].part.lines,
+            Some(LineSlice { start: 0, end: 4 }),
+            "the top inset costs one line on the first page"
+        );
+        assert!(frags[0].part.start_edge && !frags[0].part.end_edge);
+        assert_px(frags[0].height.to_f32(), 16.0 + 80.0, "first height");
+        assert_eq!(frags[1].part.lines, Some(LineSlice { start: 4, end: 8 }));
+        assert!(!frags[1].part.start_edge && frags[1].part.end_edge);
+        assert_px(frags[1].y.to_f32(), 0.0, "continuation y");
+        assert_px(frags[1].height.to_f32(), 80.0 + 10.0, "last height");
+        assert_px(
+            cursor,
+            frags[1].y.to_f32() + frags[1].height.to_f32(),
+            "cursor",
+        );
+        assert_px(cursor, 90.0, "cursor value");
+    }
+
+    /// A paragraph that fits is one fragment with both edges and both insets.
+    #[test]
+    fn fragment_inline_root_unsplit_with_insets_is_the_whole_box() {
+        let lines = uniform_lines(3, 20.0);
+        let mut geom = PaginationGeometryTable::new();
+        let (page, cursor, emitted) = super::fragment_inline_root(
+            &mut geom,
+            1,
+            0.0,
+            100.0,
+            0.0,
+            0,
+            1000.0,
+            &lines,
+            super::BlockInsets {
+                top: 16.0,
+                bottom: 10.0,
+            },
+            lines_height(&lines) + 16.0 + 10.0,
+        );
+        assert_eq!((page, emitted), (0, 1));
+        let frags = &geom.get(&1).unwrap().fragments;
+        assert_eq!(frags.len(), 1);
+        assert_eq!(frags[0].part, BoxPart::WHOLE);
+        assert_px(frags[0].height.to_f32(), 16.0 + 60.0 + 10.0, "height");
+        assert_px(cursor, 86.0, "cursor");
     }
 
     /// A paragraph starting partway down a page (non-zero `initial_cursor_y`)
@@ -10112,8 +11970,16 @@ h2 { string-set: chapter-title content(text); }
         let lines = vec![(0.0_f32, 25.0), (25.0, 50.0), (50.0, 75.0), (75.0, 100.0)];
         let mut geom = PaginationGeometryTable::new();
         let (new_page, new_cursor, emitted) = super::fragment_inline_root(
-            &mut geom, 1, 5.0, 100.0, /*initial_cursor_y=*/ 50.0,
-            /*initial_page_index=*/ 0, /*page_height_px=*/ 80.0, &lines,
+            &mut geom,
+            1,
+            5.0,
+            100.0,
+            /*initial_cursor_y=*/ 50.0,
+            /*initial_page_index=*/ 0,
+            /*page_height_px=*/ 80.0,
+            &lines,
+            super::BlockInsets::default(),
+            lines_height(&lines),
         );
         assert_eq!(emitted, 2, "expected split into 2 fragments");
         assert_eq!(new_page, 1, "second fragment lands on page 1");
@@ -10161,8 +12027,18 @@ h2 { string-set: chapter-title content(text); }
             .map(|i| (i as f32 * 50.0, i as f32 * 50.0 + 50.0))
             .collect();
         let mut geom = PaginationGeometryTable::new();
-        let (new_page, new_cursor, emitted) =
-            super::fragment_inline_root(&mut geom, 7, 0.0, 200.0, 0.0, 0, 100.0, &lines);
+        let (new_page, new_cursor, emitted) = super::fragment_inline_root(
+            &mut geom,
+            7,
+            0.0,
+            200.0,
+            0.0,
+            0,
+            100.0,
+            &lines,
+            super::BlockInsets::default(),
+            lines_height(&lines),
+        );
         assert_eq!(
             emitted, 3,
             "six lines at 50px on a 100px page → 3 fragments"
@@ -10205,8 +12081,18 @@ h2 { string-set: chapter-title content(text); }
             .map(|i| (i as f32 * 10.0, i as f32 * 10.0 + 10.0))
             .collect();
         let mut geom = PaginationGeometryTable::new();
-        let (new_page, _new_cursor, _emitted) =
-            super::fragment_inline_root(&mut geom, 7, 0.0, 200.0, 0.0, 0, 25.0, &lines);
+        let (new_page, _new_cursor, _emitted) = super::fragment_inline_root(
+            &mut geom,
+            7,
+            0.0,
+            200.0,
+            0.0,
+            0,
+            25.0,
+            &lines,
+            super::BlockInsets::default(),
+            lines_height(&lines),
+        );
         assert!(
             new_page <= crate::MAX_PAGES,
             "fragment_inline_root must clamp page advancement to MAX_PAGES \
@@ -10242,7 +12128,16 @@ h2 { string-set: chapter-title content(text); }
             .collect();
         let mut geom = PaginationGeometryTable::new();
         let (new_page, _new_cursor, emitted) = super::fragment_inline_root(
-            &mut geom, 99, 0.0, 100.0, 0.0, /*initial_page_index=*/ 2, 100.0, &lines,
+            &mut geom,
+            99,
+            0.0,
+            100.0,
+            0.0,
+            /*initial_page_index=*/ 2,
+            100.0,
+            &lines,
+            super::BlockInsets::default(),
+            lines_height(&lines),
         );
         assert_eq!(emitted, 2, "4 lines → 2 fragments");
         let frags = &geom.get(&99).unwrap().fragments;
@@ -10320,6 +12215,7 @@ h2 { string-set: chapter-title content(text); }
             y: 20.0_f32.as_px(),
             width: 30.0_f32.as_px(),
             height: 40.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         };
         let c = f.clone();
         assert_eq!(f, c);
@@ -10333,6 +12229,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 1.0_f32.as_px(),
             height: 1.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         };
         let dbg = format!("{f:?}");
         assert!(dbg.contains("Fragment"), "got: {dbg}");
@@ -10351,6 +12248,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 50.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         let c = g.clone();
         assert!(c.is_repeat);
@@ -10388,6 +12286,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         let store = crate::gcpm::running::RunningElementStore::new();
         let states = collect_running_element_states(&geom, &store);
@@ -10425,6 +12324,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         entry.fragments.push(Fragment {
             page_index: 1,
@@ -10432,6 +12332,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         let mut store = crate::gcpm::running::RunningElementStore::new();
         let instance_id = store.register(7, "banner".into(), "<p>B</p>".into());
@@ -10467,6 +12368,7 @@ h2 { string-set: chapter-title content(text); }
                 y: 0.0_f32.as_px(),
                 width: 50.0_f32.as_px(),
                 height: 20.0_f32.as_px(),
+                part: BoxPart::WHOLE,
             });
         }
         let mut store = crate::gcpm::running::RunningElementStore::new();
@@ -10494,6 +12396,7 @@ h2 { string-set: chapter-title content(text); }
                 y: 0.0_f32.as_px(),
                 width: 50.0_f32.as_px(),
                 height: 10.0_f32.as_px(),
+                part: BoxPart::WHOLE,
             });
         }
         let mut store = crate::gcpm::running::RunningElementStore::new();
@@ -10516,6 +12419,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         geom.entry(20).or_default().fragments.push(Fragment {
             page_index: 1,
@@ -10523,6 +12427,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         let mut store = crate::gcpm::running::RunningElementStore::new();
         store.register(20, "chapter".into(), "<h2>Ch2</h2>".into());
@@ -10549,6 +12454,7 @@ h2 { string-set: chapter-title content(text); }
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: 50.0_f32.as_px(),
+            part: BoxPart::WHOLE,
         });
         // node 77 is in the store but has no geometry entry → loop never visits it.
         let mut store = crate::gcpm::running::RunningElementStore::new();

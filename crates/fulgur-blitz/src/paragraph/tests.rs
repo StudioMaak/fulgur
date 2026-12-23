@@ -10,6 +10,195 @@ pub(super) const TEST_PNG: &[u8] = &[
     0x44, 0xAE, 0x42, 0x60, 0x82,
 ];
 
+// ── align_inline_boxes ────────────────────────────────────────────────
+
+/// Metrics of a 10 pt face: ascent 8, descent 2, x-height 5.
+fn box_metrics() -> LineFontMetrics {
+    LineFontMetrics {
+        ascent: 8.0,
+        descent: 2.0,
+        x_height: 5.0,
+        subscript_offset: 3.0,
+        superscript_offset: 4.0,
+    }
+}
+
+/// A line whose strut runs `[0, 10)` with the baseline 8 pt down.
+fn strut_extent() -> TextLineExtent {
+    TextLineExtent {
+        top: crate::units::Pt::ZERO,
+        bottom: 10.0_f32.as_pt(),
+    }
+}
+
+fn make_aligned_box(height: f32, baseline_offset: f32, va: VerticalAlign) -> LineItem {
+    LineItem::InlineBox(InlineBoxItem {
+        node_id: None,
+        width: 20.0_f32.as_pt(),
+        height: height.as_pt(),
+        x_offset: crate::units::Pt::ZERO,
+        computed_y: crate::units::Pt::ZERO,
+        link: None,
+        opacity: 1.0,
+        visible: true,
+        vertical_align: va,
+        baseline_offset: baseline_offset.as_pt(),
+        margin_top: crate::units::Pt::ZERO,
+    })
+}
+
+fn aligned_line(items: Vec<LineItem>) -> ShapedLine {
+    ShapedLine {
+        height: 10.0_f32.as_pt(),
+        baseline: 8.0_f32.as_pt(),
+        items,
+    }
+}
+
+fn box_y(line: &ShapedLine) -> f32 {
+    match &line.items[0] {
+        LineItem::InlineBox(ib) => ib.computed_y.to_f32(),
+        _ => panic!("expected an InlineBox at index 0"),
+    }
+}
+
+/// A box that fits inside the strut must leave the line box untouched —
+/// this is the "small inline-block inside a paragraph" shape, and it is
+/// what keeps existing output byte-identical.
+#[test]
+fn align_inline_boxes_short_baseline_box_leaves_the_line_box_alone() {
+    let mut line = aligned_line(vec![make_aligned_box(6.0, 5.0, VerticalAlign::Baseline)]);
+    align_inline_boxes(&mut line, &box_metrics(), strut_extent());
+    assert_eq!(line.height.to_f32(), 10.0);
+    assert_eq!(line.baseline.to_f32(), 8.0);
+    // baseline 8 − own baseline offset 5.
+    assert_eq!(box_y(&line), 3.0);
+}
+
+/// `middle` straddles `baseline − x-height/2`, so a 40 pt box puts 20 pt
+/// either side of 5.5 and the line grows in both directions.
+#[test]
+fn align_inline_boxes_middle_centres_on_the_x_height_midpoint() {
+    let mut line = aligned_line(vec![make_aligned_box(40.0, 40.0, VerticalAlign::Middle)]);
+    align_inline_boxes(&mut line, &box_metrics(), strut_extent());
+    // top = 8 − 2.5 − 20 = −14.5, bottom = 25.5 → height 40, shift 14.5.
+    assert_eq!(line.height.to_f32(), 40.0);
+    assert_eq!(line.baseline.to_f32(), 22.5);
+    assert_eq!(box_y(&line), 0.0);
+}
+
+/// The defect in one assertion: the same box on `middle` and on
+/// `baseline` must not land in the same place.
+#[test]
+fn align_inline_boxes_middle_and_baseline_differ_for_a_tall_box() {
+    let mut mid = aligned_line(vec![make_aligned_box(40.0, 40.0, VerticalAlign::Middle)]);
+    let mut base = aligned_line(vec![make_aligned_box(40.0, 40.0, VerticalAlign::Baseline)]);
+    align_inline_boxes(&mut mid, &box_metrics(), strut_extent());
+    align_inline_boxes(&mut base, &box_metrics(), strut_extent());
+    assert_ne!(mid.baseline.to_f32(), base.baseline.to_f32());
+    assert_ne!(mid.height.to_f32(), base.height.to_f32());
+}
+
+/// `top` and `bottom` resolve against the line box the flow-aligned
+/// boxes produced, so a tall `baseline` box drags them with it.
+#[test]
+fn align_inline_boxes_top_and_bottom_use_the_expanded_line_box() {
+    let mut line = aligned_line(vec![
+        make_aligned_box(4.0, 4.0, VerticalAlign::Top),
+        make_aligned_box(4.0, 4.0, VerticalAlign::Bottom),
+        make_aligned_box(30.0, 30.0, VerticalAlign::Baseline),
+    ]);
+    align_inline_boxes(&mut line, &box_metrics(), strut_extent());
+    // The 30 pt baseline box sits at 8 − 30 = −22; strut bottom is 10.
+    assert_eq!(line.height.to_f32(), 32.0);
+    match (&line.items[0], &line.items[1]) {
+        (LineItem::InlineBox(top), LineItem::InlineBox(bottom)) => {
+            assert_eq!(top.computed_y.to_f32(), 0.0);
+            assert_eq!(bottom.computed_y.to_f32(), 28.0);
+        }
+        _ => panic!("expected InlineBox items"),
+    }
+}
+
+/// `text-top` hangs the box from `baseline − ascent` and `text-bottom`
+/// from `baseline + descent`, neither of which involves the box's own
+/// baseline.
+#[test]
+fn align_inline_boxes_text_top_and_text_bottom_use_the_font_edges() {
+    let mut top = aligned_line(vec![make_aligned_box(30.0, 25.0, VerticalAlign::TextTop)]);
+    align_inline_boxes(&mut top, &box_metrics(), strut_extent());
+    // top = 8 − 8 = 0, so nothing shifts and the box starts at the line top.
+    assert_eq!(top.baseline.to_f32(), 8.0);
+    assert_eq!(box_y(&top), 0.0);
+
+    let mut bottom = aligned_line(vec![make_aligned_box(
+        30.0,
+        25.0,
+        VerticalAlign::TextBottom,
+    )]);
+    align_inline_boxes(&mut bottom, &box_metrics(), strut_extent());
+    // top = 8 + 2 − 30 = −20 → shift 20.
+    assert_eq!(bottom.baseline.to_f32(), 28.0);
+    assert_eq!(box_y(&bottom), 0.0);
+}
+
+/// `sub` / `super` / an explicit length all offset the box's *own*
+/// baseline from the line's.
+#[test]
+fn align_inline_boxes_offset_values_move_the_boxes_own_baseline() {
+    for (va, expected_top) in [
+        (VerticalAlign::Sub, 8.0_f32 + 3.0 - 5.0),
+        (VerticalAlign::Super, 8.0 - 4.0 - 5.0),
+        (VerticalAlign::Length(2.0_f32.as_pt()), 8.0 - 2.0 - 5.0),
+        // 50% of the extent's height (10) = 5.
+        (VerticalAlign::Percent(0.5), 8.0 - 5.0 - 5.0),
+    ] {
+        let mut line = aligned_line(vec![make_aligned_box(6.0, 5.0, va)]);
+        align_inline_boxes(&mut line, &box_metrics(), strut_extent());
+        let shift = -expected_top.min(0.0);
+        assert_eq!(
+            box_y(&line),
+            expected_top + shift,
+            "unexpected placement for {va:?}"
+        );
+    }
+}
+
+/// A line with no inline box at all is a no-op, including for images,
+/// whose `computed_y` must not be perturbed when nothing shifts.
+#[test]
+fn align_inline_boxes_without_inline_boxes_is_a_noop() {
+    let mut img = make_inline_image(4.0, 4.0, VerticalAlign::Baseline);
+    img.computed_y = 4.0_f32.as_pt();
+    let mut line = aligned_line(vec![LineItem::Image(img)]);
+    align_inline_boxes(&mut line, &box_metrics(), strut_extent());
+    assert_eq!(line.height.to_f32(), 10.0);
+    assert_eq!(line.baseline.to_f32(), 8.0);
+    match &line.items[0] {
+        LineItem::Image(i) => assert_eq!(i.computed_y.to_f32(), 4.0),
+        _ => panic!("expected an Image"),
+    }
+}
+
+/// When a tall box does shift the line, an already-placed image has to
+/// travel with it or it detaches from the text it was injected beside.
+#[test]
+fn align_inline_boxes_shifts_images_along_with_the_line() {
+    let mut img = make_inline_image(4.0, 4.0, VerticalAlign::Baseline);
+    img.computed_y = 4.0_f32.as_pt();
+    let mut line = aligned_line(vec![
+        LineItem::Image(img),
+        make_aligned_box(30.0, 30.0, VerticalAlign::Baseline),
+    ]);
+    align_inline_boxes(&mut line, &box_metrics(), strut_extent());
+    // Box top = 8 − 30 = −22 → shift 22.
+    assert_eq!(line.baseline.to_f32(), 30.0);
+    match &line.items[0] {
+        LineItem::Image(i) => assert_eq!(i.computed_y.to_f32(), 26.0),
+        _ => panic!("expected an Image"),
+    }
+}
+
 fn make_inline_image(width: f32, height: f32, va: VerticalAlign) -> InlineImage {
     InlineImage {
         data: Arc::new(TEST_PNG.to_vec()),
@@ -468,6 +657,9 @@ fn line_item_inline_box_variant_can_be_constructed() {
         link: None,
         opacity: 1.0,
         visible: true,
+        vertical_align: crate::paragraph::VerticalAlign::Baseline,
+        baseline_offset: 20.0_f32.as_pt(),
+        margin_top: crate::units::Pt::ZERO,
     });
     match item {
         LineItem::InlineBox(ib) => {
@@ -512,6 +704,9 @@ fn line_item_debug_impl_covers_all_variants() {
         link: None,
         opacity: 1.0,
         visible: true,
+        vertical_align: crate::paragraph::VerticalAlign::Baseline,
+        baseline_offset: 5.0_f32.as_pt(),
+        margin_top: crate::units::Pt::ZERO,
     });
     let s = format!("{:?}", ib);
     assert!(s.contains("InlineBox"), "{}", s);
@@ -702,6 +897,9 @@ fn recalculate_line_box_skips_inline_box_items() {
                 link: None,
                 opacity: 1.0,
                 visible: true,
+                vertical_align: crate::paragraph::VerticalAlign::Baseline,
+                baseline_offset: 20.0_f32.as_pt(),
+                margin_top: crate::units::Pt::ZERO,
             }),
         ],
     };

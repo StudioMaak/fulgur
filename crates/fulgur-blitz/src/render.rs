@@ -4,7 +4,9 @@ use crate::drawables::Drawables;
 use crate::error::{Error, Result};
 use crate::gcpm::GcpmContext;
 use crate::gcpm::counter::resolve_content_to_html_with_anchor;
-use crate::gcpm::margin_box::{Edge, MarginBoxPosition, MarginBoxRect, compute_edge_layout};
+use crate::gcpm::margin_box::{
+    BlockAlign, Edge, MarginBoxPosition, MarginBoxRect, TextAlign, compute_edge_layout,
+};
 use crate::gcpm::running::RunningElementStore;
 use crate::gcpm::target_ref::AnchorMap;
 use crate::units::F32Units;
@@ -1101,6 +1103,21 @@ fn finish_tagged(
     }
 }
 
+/// The block entry to paint for one fragment: the entry itself for a whole
+/// box, or a copy whose style has no border, padding or radii at the edges
+/// the fragment does not have. Only a box broken across pages pays the copy.
+fn block_for_part(
+    block: &crate::drawables::BlockEntry,
+    part: crate::pagination_layout::BoxPart,
+) -> std::borrow::Cow<'_, crate::drawables::BlockEntry> {
+    if part.start_edge && part.end_edge {
+        return std::borrow::Cow::Borrowed(block);
+    }
+    let mut sliced = block.clone();
+    sliced.style = sliced.style.sliced(part.start_edge, part.end_edge);
+    std::borrow::Cow::Owned(sliced)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_fragment(
     canvas: &mut crate::draw_primitives::Canvas<'_, '_>,
@@ -1130,7 +1147,11 @@ pub(crate) fn dispatch_fragment(
     // share a single opacity group. See `draw_list_item_with_block`
     // for the v1 mirror.
     if let Some(li) = drawables.list_items.get(&node_id) {
-        let block_for_li = drawables.block_styles.get(&node_id);
+        let block_for_li = drawables
+            .block_styles
+            .get(&node_id)
+            .map(|b| block_for_part(b, frag.part));
+        let block_for_li = block_for_li.as_deref();
         let para_for_li = drawables.paragraphs.get(&node_id);
         draw_list_item_with_block(
             canvas,
@@ -1164,6 +1185,8 @@ pub(crate) fn dispatch_fragment(
     // same node_id: combine into one `draw_with_opacity` group. See
     // `draw_block_with_inner_content` for the v1 mirror.
     if let Some(block) = drawables.block_styles.get(&node_id) {
+        let block = block_for_part(block, frag.part);
+        let block = block.as_ref();
         // Suppress the inline-paragraph branch of
         // `draw_block_with_inner_content` when paragraph_slices owns
         // this NodeId (Case A: container is itself the inline root, so
@@ -1842,6 +1865,8 @@ fn draw_under_clip(
     margin_top_pt: f32,
     page_index: u32,
 ) {
+    let block = block_for_part(block, frag.part);
+    let block = block.as_ref();
     use crate::draw_primitives::draw_with_opacity;
 
     let total_width = block
@@ -1894,6 +1919,7 @@ fn draw_under_clip(
         // must also stay outside the clip path pushed below.
         if let Some(li) = list_item
             && li.visible
+            && frag.part.start_edge
         {
             draw_list_item_marker_tagged(canvas, li, node_id, drawables, x_pt, y_pt);
         }
@@ -2221,6 +2247,8 @@ fn draw_under_opacity(
     margin_top_pt: f32,
     page_index: u32,
 ) {
+    let block = block_for_part(block, frag.part);
+    let block = block.as_ref();
     use crate::draw_primitives::draw_with_opacity;
 
     draw_with_opacity(canvas, block.opacity, |canvas| {
@@ -3288,7 +3316,7 @@ fn draw_list_item_with_block(
     let inner_y = y + inset.1;
 
     draw_with_opacity(canvas, list_item.opacity, |canvas| {
-        if list_item.visible {
+        if list_item.visible && frag.part.start_edge {
             draw_list_item_marker_tagged(canvas, list_item, node_id, drawables, x, y);
         }
         if let Some(b) = block {
@@ -3492,6 +3520,9 @@ fn draw_paragraph_inner_paint(
 /// `position: fixed`). Either case means each fragment carries the
 /// full content, so the function returns every line unmodified.
 /// `true` triggers the cumulative-height slicing logic.
+///
+/// A fragment that recorded its line range (`part.lines`) is drawn from that
+/// record; the height matching below is only for fragments without one.
 fn paragraph_lines_for_page(
     all_lines: &[crate::paragraph::ShapedLine],
     fragments: &[crate::pagination_layout::Fragment],
@@ -3499,6 +3530,10 @@ fn paragraph_lines_for_page(
     is_split: bool,
 ) -> Option<Vec<crate::paragraph::ShapedLine>> {
     let target_pos = fragments.iter().position(|f| f.page_index == page_index)?;
+
+    if let Some(slice) = fragments[target_pos].part.lines {
+        return lines_of_slice(all_lines, slice);
+    }
 
     if !is_split {
         return Some(all_lines.to_vec());
@@ -3538,13 +3573,20 @@ fn paragraph_lines_for_page(
         return None;
     }
 
-    let sliced: Vec<crate::paragraph::ShapedLine> = all_lines[start_idx..end_idx]
+    Some(rebase_lines(&all_lines[start_idx..end_idx], consumed))
+}
+
+/// Copy `lines` with their paragraph-absolute coordinates (baseline and
+/// inline image `computed_y`) moved up by `consumed`, the height of the
+/// lines drawn in earlier fragments.
+fn rebase_lines(
+    lines: &[crate::paragraph::ShapedLine],
+    consumed: crate::units::Pt,
+) -> Vec<crate::paragraph::ShapedLine> {
+    lines
         .iter()
         .cloned()
         .map(|mut line| {
-            // Rebase paragraph-absolute coords (baseline + inline
-            // image `computed_y`) to fragment-local. Mirror
-            // `ParagraphRender::slice_for_page` exactly.
             line.baseline -= consumed;
             for item in &mut line.items {
                 if let crate::paragraph::LineItem::Image(img) = item {
@@ -3553,8 +3595,33 @@ fn paragraph_lines_for_page(
             }
             line
         })
-        .collect();
-    Some(sliced)
+        .collect()
+}
+
+/// The lines a fragment recorded as its own, rebased so the first of them
+/// starts at the fragment's content top.
+///
+/// The rebase uses the heights these lines are drawn with, so the slice
+/// lands where an unbroken paragraph would have drawn it. The walk counts
+/// the same Parley lines convert shapes, one `ShapedLine` each, so the range
+/// is always inside `all_lines`; the clamp only keeps a release build from
+/// panicking if that ever stops holding.
+fn lines_of_slice(
+    all_lines: &[crate::paragraph::ShapedLine],
+    slice: crate::pagination_layout::LineSlice,
+) -> Option<Vec<crate::paragraph::ShapedLine>> {
+    debug_assert!(
+        slice.end as usize <= all_lines.len(),
+        "line slice {slice:?} outside a paragraph of {} lines",
+        all_lines.len()
+    );
+    let start = (slice.start as usize).min(all_lines.len());
+    let end = (slice.end as usize).min(all_lines.len());
+    if end <= start {
+        return None;
+    }
+    let consumed: crate::units::Pt = all_lines[..start].iter().map(|l| l.height).sum();
+    Some(rebase_lines(&all_lines[start..end], consumed))
 }
 
 /// Build krilla Metadata from Config.
@@ -3628,11 +3695,17 @@ fn parse_datetime(s: &str) -> Option<krilla::metadata::DateTime> {
 
 /// Cached max-content width and rendered `Drawables` for margin boxes.
 /// Measure cache: (html, page_height as bits) → max-content width.
-/// Render cache: (html, final_width as bits, final_height as bits) →
-/// (`Drawables`, `PaginationGeometryTable`).
+/// Render cache: (html, final_width as bits, final_height as bits,
+/// alignment) → (`Drawables`, `PaginationGeometryTable`).
+///
+/// The alignment belongs in the render key because it is written into the
+/// wrapper *before* layout, so it decides where the glyphs land: `@top-left`
+/// and `@top-right` holding identical content on identically-sized rects are
+/// not interchangeable renders. Two slots that do share an alignment still
+/// share the entry.
 type MeasureCache = HashMap<(String, u32, u32), crate::units::Pt>;
 type RenderCache = HashMap<
-    (String, u32, u32),
+    (String, u32, u32, TextAlign, BlockAlign),
     (
         crate::drawables::Drawables,
         crate::pagination_layout::PaginationGeometryTable,
@@ -3935,6 +4008,7 @@ impl<'a> MarginBoxRenderer<'a> {
             .get(&page_idx)
             .map(String::as_str);
         let mut resolved_htmls: BTreeMap<MarginBoxPosition, String> = BTreeMap::new();
+        let mut resolved_contents: BTreeMap<MarginBoxPosition, String> = BTreeMap::new();
         for (&pos, rule) in &effective_boxes {
             let content_html = resolve_content_to_html_with_anchor(
                 &rule.content,
@@ -3949,8 +4023,19 @@ impl<'a> MarginBoxRenderer<'a> {
             );
             if !content_html.is_empty() && content_html.len() <= crate::MAX_MARGIN_BOX_CONTENT_BYTES
             {
+                // Two forms of the same box. `resolved_htmls` keeps the
+                // author's declarations wrapped around the content, which is
+                // what the measure passes size and what the caches key on —
+                // unchanged, because a declaration like `font-size` legitimately
+                // changes the box's max-content width.
+                //
+                // `resolved_contents` keeps the bare content. The render pass
+                // uses it and hands the declarations to `margin_box_document`
+                // separately, so they can style the *box* — a background has to
+                // fill the box's whole band, and an inner wrapper sized to its
+                // own content cannot do that.
                 let html = if rule.declarations.is_empty() {
-                    content_html
+                    content_html.clone()
                 } else {
                     format!(
                         "<div style=\"{}\">{}</div>",
@@ -3962,6 +4047,7 @@ impl<'a> MarginBoxRenderer<'a> {
                 // `MAX_MARGIN_BOX_CONTENT_BYTES`.
                 if html.len() <= crate::MAX_MARGIN_BOX_CONTENT_BYTES {
                     resolved_htmls.insert(pos, html);
+                    resolved_contents.insert(pos, content_html);
                 }
             }
         }
@@ -4088,10 +4174,27 @@ impl<'a> MarginBoxRenderer<'a> {
                 .copied()
                 .unwrap_or_else(|| pos.bounding_rect(page_size, resolved_margin));
 
+            // CSS Paged Media 3 §5.3.2 gives each slot a default alignment.
+            // Without it every box renders flush to the top-left of its
+            // rect, which for a lone `@bottom-right` — whose rect spans the
+            // whole content width — puts the footer at the *left* margin.
+            //
+            // It is a *default*, so an author's own `vertical-align` in the
+            // at-rule replaces it. `text-align` needs no equivalent here: it
+            // is inherited, so the author's copy rides along in
+            // `declarations` on the inner element and wins by cascade.
+            let text_align = pos.default_text_align();
+            let block_align = effective_boxes
+                .get(&pos)
+                .and_then(|rule| rule.vertical_align)
+                .unwrap_or_else(|| pos.default_block_align());
+
             let cache_key = (
                 html.clone(),
                 width_key(rect.width.to_f32()),
                 width_key(rect.height.to_f32()),
+                text_align,
+                block_align,
             );
             if let Some((drawables, geometry)) = self.render_cache.get(&cache_key) {
                 paint_margin_box(canvas, &rect, drawables, geometry);
@@ -4101,9 +4204,21 @@ impl<'a> MarginBoxRenderer<'a> {
                 undrawn += 1;
                 continue;
             }
-            let render_html = format!(
-                "<html><head><style>{}</style></head><body style=\"margin:0;padding:0;\">{}</body></html>",
-                self.margin_css, html
+            let declarations = effective_boxes
+                .get(&pos)
+                .map(|rule| rule.declarations.as_str())
+                .unwrap_or("");
+            let content = resolved_contents
+                .get(&pos)
+                .map(String::as_str)
+                .unwrap_or(html.as_str());
+            let render_html = margin_box_document(
+                &self.margin_css,
+                declarations,
+                content,
+                rect.height,
+                text_align,
+                block_align,
             );
             let mut render_doc = crate::blitz_adapter::parse_and_layout(
                 &render_html,
@@ -4113,9 +4228,21 @@ impl<'a> MarginBoxRenderer<'a> {
                 self.system_fonts,
             );
             let empty_column_styles = crate::column_css::ColumnStyleTable::new();
+            // Half a CSS pixel of slack on the page height. A box whose
+            // content exactly fills it — a bottom-aligned box, whose
+            // content's bottom edge lands precisely on the box's own
+            // height — otherwise trips the fragmenter's boundary test on
+            // a float comparison, spills onto a second page, and vanishes:
+            // only page 0 is ever drawn. `@left-bottom` / `@right-bottom`
+            // lost their content outright this way.
+            //
+            // The slack is far too small to change where genuinely
+            // overflowing content is cut, which must keep happening —
+            // that clipping is what stops an oversized margin box from
+            // painting over the page body.
             let geometry = crate::pagination_layout::run_pass_with_break_styles(
                 &mut render_doc,
-                rect.height.in_px(),
+                rect.height.in_px() + 0.5.as_px(),
                 &empty_column_styles,
             );
             let dummy_store = RunningElementStore::new();
@@ -4146,6 +4273,87 @@ impl<'a> MarginBoxRenderer<'a> {
         // unclickable. Boxes left undrawn by the layout budget do not count.
         resolved_htmls.len() > undrawn
     }
+}
+
+/// Build the document Blitz lays out for one margin box.
+///
+/// This is the handoff between the two halves of margin-box layout. fulgur
+/// owns the box's rect: `compute_edge_layout` implements the CSS Paged
+/// Media 3 §5.3.3 distribution in Rust, over intrinsic sizes the engine
+/// measured. Everything *inside* that rect is the engine's, so the rect and
+/// the slot's §5.3.2 default alignment are handed over as ordinary CSS
+/// rather than applied afterwards to the painted result — a paint-time
+/// translation would drag the box's background and borders along with its
+/// content, when only the content is meant to move.
+///
+/// Two nested elements, because they are two different things:
+///
+/// Two nested elements, because they are two different things:
+///
+/// - `<body>` is the **slot**: its `margin` / `padding` are zeroed so the
+///   renderer can paint at `rect.x, rect.y` against a (0, 0) body offset.
+/// - the `<div>` is the **margin box**: it takes the rect's height, carries
+///   the author's declarations, and aligns the content inside itself.
+///
+/// The author's declarations have to land on that div rather than on an
+/// inner wrapper, because an inner wrapper is sized to its own content — a
+/// `background` then painted only the strip the text occupied instead of the
+/// whole band. They cannot go on the body either: a body background is not
+/// emitted by this render path at all.
+///
+/// Content taller than its band now spills out of it rather than being cut
+/// off, because the box has an explicit height and centring overflows in
+/// both directions. The reference engines disagree on this degenerate case —
+/// WeasyPrint spills the same way, Chrome contains it — and `overflow:
+/// hidden` does not clip in this render path, so containing it needs the
+/// clip machinery the main path uses. Tracked in paperworx-repros as the
+/// remaining half of item 5.
+///
+/// `margin` is re-zeroed *after* the declarations, so it is the one property
+/// an author cannot set here. The box is positioned by fulgur, not by the
+/// document, and a margin would shift it off the rect the renderer paints
+/// against. `padding` stays overridable — it insets content within the
+/// background, which is exactly what it should do.
+///
+/// Keeping them apart is what makes a `background` fill the whole band, as
+/// Chrome does — the author's declarations used to render on an inner
+/// wrapper sized to its own content, so a background painted only the strip
+/// the text occupied. It also makes an author `margin` behave: it insets the
+/// box within the slot, which is what margin means, while the slot itself
+/// stays pinned to the rect the renderer paints against.
+///
+/// Author declarations come last in the box's style attribute, so they beat
+/// the defaults written before them. `text-align` is inherited, so content
+/// picks it up either way.
+fn margin_box_document(
+    margin_css: &str,
+    declarations: &str,
+    content_html: &str,
+    height: crate::units::Pt,
+    text_align: TextAlign,
+    block_align: BlockAlign,
+) -> String {
+    // Column flex is how the engine is asked to place the content block.
+    // Measured on Blitz: `justify-content` resolves exactly, while
+    // `display: table-cell` + `vertical-align: middle` leaves the content
+    // sitting at the box's top edge.
+    let justify = match block_align {
+        BlockAlign::Top => "flex-start",
+        BlockAlign::Middle => "center",
+        BlockAlign::Bottom => "flex-end",
+    };
+    format!(
+        "<html><head><style>{}</style></head>\
+         <body style=\"margin:0;padding:0;\">\
+         <div style=\"height:{}pt;display:flex;flex-direction:column;\
+         justify-content:{};text-align:{};{};margin:0;\">{}</div></body></html>",
+        margin_css,
+        height.to_f32(),
+        justify,
+        text_align.as_css(),
+        escape_attr(declarations),
+        content_html
+    )
 }
 
 /// Get a layout dimension of the first non-zero child of `<body>` in a Blitz document.
@@ -4964,6 +5172,9 @@ mod tests {
             link: None,
             opacity: 1.0,
             visible: true,
+            vertical_align: crate::paragraph::VerticalAlign::Baseline,
+            baseline_offset: 10.0_f32.as_pt(),
+            margin_top: crate::units::Pt::ZERO,
         };
         let line = make_shaped_line(vec![crate::paragraph::LineItem::InlineBox(item)]);
         let para = make_para(vec![line]);
@@ -4981,6 +5192,9 @@ mod tests {
             link: None,
             opacity: 1.0,
             visible: true,
+            vertical_align: crate::paragraph::VerticalAlign::Baseline,
+            baseline_offset: 10.0_f32.as_pt(),
+            margin_top: crate::units::Pt::ZERO,
         };
         make_para(vec![make_shaped_line(vec![
             crate::paragraph::LineItem::InlineBox(item),
@@ -5237,6 +5451,9 @@ mod tests {
             link: None,
             opacity: 1.0,
             visible: true,
+            vertical_align: crate::paragraph::VerticalAlign::Baseline,
+            baseline_offset: 10.0_f32.as_pt(),
+            margin_top: crate::units::Pt::ZERO,
         };
         let line = make_shaped_line(vec![
             crate::paragraph::LineItem::Image(img),
@@ -5309,6 +5526,7 @@ mod tests {
             y: 0.0_f32.as_px(),
             width: 100.0_f32.as_px(),
             height: height.as_px(),
+            part: crate::pagination_layout::BoxPart::WHOLE,
         }
     }
 
@@ -5386,6 +5604,61 @@ mod tests {
             (sliced[0].baseline.to_f32() - 9.0).abs() < 0.01,
             "baseline rebased: 21pt - 12pt consumed = 9pt"
         );
+    }
+
+    fn slice(start: u32, end: u32) -> crate::pagination_layout::LineSlice {
+        crate::pagination_layout::LineSlice { start, end }
+    }
+
+    fn four_lines() -> Vec<crate::paragraph::ShapedLine> {
+        vec![
+            make_line(12.0, 9.0),
+            make_line(12.0, 21.0),
+            make_line(12.0, 33.0),
+            make_line(12.0, 45.0),
+        ]
+    }
+
+    #[test]
+    fn lines_of_slice_first_part_keeps_baselines() {
+        let got = lines_of_slice(&four_lines(), slice(0, 2)).unwrap();
+        assert_eq!(got.len(), 2);
+        assert!((got[0].baseline.to_f32() - 9.0).abs() < 0.01);
+        assert!((got[1].baseline.to_f32() - 21.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn lines_of_slice_later_part_rebases_by_consumed_heights() {
+        let got = lines_of_slice(&four_lines(), slice(2, 4)).unwrap();
+        assert_eq!(got.len(), 2);
+        // Consumed: 2 x 12pt.
+        assert!((got[0].baseline.to_f32() - 9.0).abs() < 0.01);
+        assert!((got[1].baseline.to_f32() - 21.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn paragraph_lines_for_page_prefers_recorded_line_slice() {
+        // Fragment heights include a 16px inset, which the height walk
+        // would read as "one line only" (16px = 12pt); the recorded slice
+        // says two.
+        let lines = four_lines();
+        let mut first = make_fragment(0, 16.0);
+        first.part = crate::pagination_layout::BoxPart {
+            start_edge: true,
+            end_edge: false,
+            lines: Some(slice(0, 2)),
+        };
+        let mut second = make_fragment(1, 16.0);
+        second.part = crate::pagination_layout::BoxPart {
+            start_edge: false,
+            end_edge: true,
+            lines: Some(slice(2, 4)),
+        };
+        let fragments = vec![first, second];
+        let p0 = paragraph_lines_for_page(&lines, &fragments, 0, true).unwrap();
+        let p1 = paragraph_lines_for_page(&lines, &fragments, 1, true).unwrap();
+        assert_eq!((p0.len(), p1.len()), (2, 2));
+        assert!((p1[0].baseline.to_f32() - 9.0).abs() < 0.01);
     }
 
     #[test]
@@ -5594,6 +5867,7 @@ mod tests {
             y: 0.0_f32.as_px(),
             width: 0.0_f32.as_px(),
             height: height.as_px(),
+            part: crate::pagination_layout::BoxPart::WHOLE,
         }
     }
 
@@ -6060,6 +6334,9 @@ mod tests {
             link: None,
             opacity: 1.0,
             visible: true,
+            vertical_align: crate::paragraph::VerticalAlign::Baseline,
+            baseline_offset: 20.0_f32.as_pt(),
+            margin_top: crate::units::Pt::ZERO,
         };
         let line = crate::paragraph::ShapedLine {
             height: 16.0_f32.as_pt(),

@@ -13,6 +13,13 @@ use bookmark::BookmarkMapping;
 use margin_box::MarginBoxPosition;
 
 /// A simple CSS selector parsed from a style rule.
+///
+/// The three bare forms are kept as their own variants so the common case
+/// stays allocation-free and readable; anything else that is still a single
+/// *compound* selector — a tag with qualifiers, or more than one qualifier —
+/// lands in [`ParsedSelector::Compound`]. Combinators (`a b`, `a > b`) and
+/// selector lists (`a, b`) remain unsupported, and the parser now says so
+/// out loud instead of dropping the rule silently.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedSelector {
     /// A class selector, e.g. `.header`
@@ -21,14 +28,108 @@ pub enum ParsedSelector {
     Id(String),
     /// A tag name selector, e.g. `header`
     Tag(String),
+    /// A compound selector, e.g. `section[data-section="hdr"]` or `p.note#x`.
+    Compound(CompoundSelector),
+}
+
+/// A compound CSS selector: an optional type selector followed by any number
+/// of qualifiers, all of which must match the same element.
+///
+/// This is the shape a themed document actually writes. `parts` is never
+/// empty for a selector the parser accepts — a bare tag reduces to
+/// [`ParsedSelector::Tag`] before a `Compound` is ever built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompoundSelector {
+    /// The type selector, lowercased. `None` for a selector that starts with
+    /// a qualifier (`[data-role]`, `.note`).
+    pub tag: Option<String>,
+    /// The qualifiers, in source order.
+    pub parts: Vec<SelectorPart>,
+}
+
+/// One qualifier within a [`CompoundSelector`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectorPart {
+    /// `.name`
+    Class(String),
+    /// `#name`
+    Id(String),
+    /// `[name]` or `[name <op> "value"]`
+    Attr {
+        /// The attribute's local name, lowercased.
+        name: String,
+        /// The match to apply. `None` is a bare presence test.
+        test: Option<(AttrOp, String)>,
+    },
+}
+
+/// The attribute matching operators CSS Selectors 4 §6 defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttrOp {
+    /// `[a=v]` — exact match.
+    Equals,
+    /// `[a~=v]` — one of a whitespace-separated list.
+    Includes,
+    /// `[a|=v]` — equal to `v`, or starting with `v-`.
+    DashMatch,
+    /// `[a^=v]` — prefix.
+    Prefix,
+    /// `[a$=v]` — suffix.
+    Suffix,
+    /// `[a*=v]` — substring.
+    Substring,
+}
+
+impl AttrOp {
+    /// Apply the operator to an element's actual attribute value.
+    ///
+    /// An empty `value` never matches for the three substring operators,
+    /// per Selectors 4 §6.2 — the whole point of the rule is that
+    /// `[a^=""]` must not match everything.
+    pub fn matches(self, actual: &str, value: &str) -> bool {
+        match self {
+            AttrOp::Equals => actual == value,
+            AttrOp::Includes => {
+                !value.is_empty() && actual.split_ascii_whitespace().any(|t| t == value)
+            }
+            AttrOp::DashMatch => {
+                actual == value
+                    || (actual.len() > value.len()
+                        && actual.starts_with(value)
+                        && actual.as_bytes()[value.len()] == b'-')
+            }
+            AttrOp::Prefix => !value.is_empty() && actual.starts_with(value),
+            AttrOp::Suffix => !value.is_empty() && actual.ends_with(value),
+            AttrOp::Substring => !value.is_empty() && actual.contains(value),
+        }
+    }
+
+    /// The operator's CSS spelling, for rebuilding the selector as text.
+    pub fn as_css(self) -> &'static str {
+        match self {
+            AttrOp::Equals => "=",
+            AttrOp::Includes => "~=",
+            AttrOp::DashMatch => "|=",
+            AttrOp::Prefix => "^=",
+            AttrOp::Suffix => "$=",
+            AttrOp::Substring => "*=",
+        }
+    }
 }
 
 /// CSS specificity for the flat (Tag | Class | Id) grammar `ParsedSelector`
-/// currently supports. Each mapping's selector is a single simple selector
-/// (no compounds — fulgur-j63u/nmo track that separately), so specificity
-/// collapses to one tier instead of the full `(id, class, type)` triple
-/// real CSS specificity uses. Declaration order gives `Tag < Class < Id`,
-/// matching the CSS specification's precedence.
+/// currently supports. Specificity collapses to one tier instead of the
+/// full `(id, class, type)` triple real CSS specificity uses. Declaration
+/// order gives `Tag < Class < Id`, matching the CSS specification's
+/// precedence.
+///
+/// A [`ParsedSelector::Compound`] collapses to the highest tier among its
+/// qualifiers. Within a one-tier model that is the only faithful reduction:
+/// real specificity sums the components, so the largest component is what
+/// decides every comparison this enum is used for. It does mean two
+/// compounds that differ only below their top tier (`p.a.b` vs `p.a`) tie
+/// here and fall through to the later-wins order tie-break in
+/// `blitz_adapter`'s mapping resolution, exactly as two plain classes do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum SelectorSpecificity {
     Tag,
@@ -43,6 +144,19 @@ pub(crate) fn specificity(selector: &ParsedSelector) -> SelectorSpecificity {
         ParsedSelector::Tag(_) => SelectorSpecificity::Tag,
         ParsedSelector::Class(_) => SelectorSpecificity::Class,
         ParsedSelector::Id(_) => SelectorSpecificity::Id,
+        // An attribute qualifier carries class-level specificity in CSS, so
+        // it shares the `Class` tier. `parts` is non-empty for any compound
+        // the parser builds (a bare tag reduces to `Tag` first), so the
+        // fallback only covers a hypothetical tag-only compound.
+        ParsedSelector::Compound(compound) => compound
+            .parts
+            .iter()
+            .map(|part| match part {
+                SelectorPart::Id(_) => SelectorSpecificity::Id,
+                SelectorPart::Class(_) | SelectorPart::Attr { .. } => SelectorSpecificity::Class,
+            })
+            .max()
+            .unwrap_or(SelectorSpecificity::Tag),
     }
 }
 
@@ -434,8 +548,17 @@ pub struct MarginBoxRule {
     pub position: MarginBoxPosition,
     /// Parsed content items from the `content` property.
     pub content: Vec<ContentItem>,
-    /// Raw CSS declarations (excluding `content`) for future use.
+    /// Raw CSS declarations (excluding `content` and `vertical-align`) for future use.
     pub declarations: String,
+    /// The box's own `vertical-align`, when the author set one.
+    ///
+    /// Held apart from `declarations` because it describes the *box*, not its
+    /// content: it says where the content block sits inside the box, so it has
+    /// to reach the wrapper the renderer sizes to the box rect. Left in the
+    /// declarations string it would land on the inner element and do nothing.
+    /// `None` means the slot's §5.3.2 default applies — see
+    /// [`margin_box::MarginBoxPosition::default_block_align`].
+    pub vertical_align: Option<margin_box::BlockAlign>,
 }
 
 /// Aggregated GCPM context extracted from a stylesheet.
@@ -556,6 +679,7 @@ mod tests {
                     style: CounterStyle::Decimal,
                 }],
                 declarations: String::new(),
+                vertical_align: None,
             }],
             running_mappings: vec![],
             string_set_mappings: vec![],
@@ -610,6 +734,7 @@ mod tests {
                 position: MarginBoxPosition::TopCenter,
                 content: vec![],
                 declarations: String::new(),
+                vertical_align: None,
             }],
             running_mappings: vec![RunningMapping {
                 parsed: ParsedSelector::Class("b-header".to_string()),
@@ -737,7 +862,76 @@ mod content_item_target_tests {
                 kind: TargetTextKind::Content,
             }],
             declarations: String::new(),
+            vertical_align: None,
         });
         assert!(ctx.has_target_references());
+    }
+
+    /// A compound selector collapses to the highest tier among its
+    /// qualifiers. Upstream's `specificity` was written when
+    /// `ParsedSelector` had no `Compound` variant (its doc said so), so this
+    /// pins the reduction the fork chose when the two met.
+    #[test]
+    fn compound_specificity_is_the_highest_tier_present() {
+        let compound = |tag: Option<&str>, parts: Vec<SelectorPart>| {
+            ParsedSelector::Compound(CompoundSelector {
+                tag: tag.map(str::to_string),
+                parts,
+            })
+        };
+
+        // An id qualifier dominates whatever else is in the compound.
+        assert_eq!(
+            specificity(&compound(
+                Some("p"),
+                vec![
+                    SelectorPart::Class("note".into()),
+                    SelectorPart::Id("x".into()),
+                ]
+            )),
+            SelectorSpecificity::Id
+        );
+
+        // An attribute qualifier is class-level, not tag-level — this is the
+        // shape a themed document writes (`section[data-section="hdr"]`).
+        assert_eq!(
+            specificity(&compound(
+                Some("section"),
+                vec![SelectorPart::Attr {
+                    name: "data-section".into(),
+                    test: None,
+                }]
+            )),
+            SelectorSpecificity::Class
+        );
+
+        // ...so it outranks a bare tag and ties with a bare class, which is
+        // what makes the later-wins order tie-break the deciding rule there.
+        assert!(
+            specificity(&compound(
+                Some("section"),
+                vec![SelectorPart::Attr {
+                    name: "data-section".into(),
+                    test: None,
+                }]
+            )) > specificity(&ParsedSelector::Tag("section".into()))
+        );
+        assert_eq!(
+            specificity(&compound(
+                Some("section"),
+                vec![SelectorPart::Attr {
+                    name: "data-section".into(),
+                    test: None,
+                }]
+            )),
+            specificity(&ParsedSelector::Class("hdr".into()))
+        );
+
+        // The documented-impossible empty compound stays at the bottom tier
+        // rather than panicking.
+        assert_eq!(
+            specificity(&compound(Some("p"), vec![])),
+            SelectorSpecificity::Tag
+        );
     }
 }

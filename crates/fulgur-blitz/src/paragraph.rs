@@ -140,7 +140,8 @@ pub struct ShapedGlyphRun {
     pub link: Option<Arc<LinkSpan>>,
 }
 
-/// Vertical alignment for inline replaced elements (images).
+/// Vertical alignment for inline-level boxes: inline replaced elements
+/// (images) and atomic inline boxes (`display: inline-block` and friends).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum VerticalAlign {
     #[default]
@@ -197,6 +198,28 @@ pub struct InlineBoxItem {
     pub link: Option<Arc<LinkSpan>>,
     pub opacity: f32,
     pub visible: bool,
+    /// CSS `vertical-align` computed on the inline box itself.
+    ///
+    /// Parley knows nothing about `vertical-align`: it always puts an inline
+    /// box's *bottom* edge on the line's baseline. `align_inline_boxes`
+    /// re-places the box from this value.
+    pub vertical_align: VerticalAlign,
+    /// Distance from the box's **margin** box top edge down to the baseline
+    /// it contributes to the line (CSS 2.1 §10.8.1: the baseline of its last
+    /// in-flow line box, measured from the edge `height` is measured from).
+    ///
+    /// Equal to `height` when the box has no usable baseline — no in-flow
+    /// line box, or `overflow` other than `visible` — which is exactly the
+    /// spec's "use the bottom margin edge" rule.
+    pub baseline_offset: crate::units::Pt,
+    /// The box's own `margin-top`.
+    ///
+    /// `height` and `baseline_offset` are margin-box quantities because
+    /// that is what Parley hands over and what CSS aligns, but `computed_y`
+    /// has to come back out as a **border** box top for the renderer. This
+    /// is the offset between the two; see
+    /// `blitz_adapter::extract_inline_box_margin_top`.
+    pub margin_top: crate::units::Pt,
 }
 
 /// A single item in a shaped line: text glyph run, inline image, or an
@@ -973,6 +996,131 @@ pub struct LineFontMetrics {
     pub x_height: f32,
     pub subscript_offset: f32,
     pub superscript_offset: f32,
+}
+
+/// The line box occupied by everything that is *not* an atomic inline box —
+/// the CSS 2.1 §10.8 strut, the line's own glyph runs, and any already-placed
+/// inline image. Both fields are line-relative pt, measured from the line's
+/// pre-alignment top edge (so `top` is normally `0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextLineExtent {
+    pub top: crate::units::Pt,
+    pub bottom: crate::units::Pt,
+}
+
+/// Place every `LineItem::InlineBox` on the line according to its CSS
+/// `vertical-align`, growing the line box where a box sticks out.
+///
+/// ## Why this exists
+///
+/// Parley has no `vertical-align` and no strut: it puts every inline box's
+/// *bottom* edge on the baseline and folds the box's entire height into the
+/// line's ascent (`parley-0.6.0 layout/line/greedy.rs:486`). When the tallest
+/// thing on the line is an inline box, that puts the line's baseline at the
+/// box's bottom edge — roughly half a box height below where `middle` wants
+/// it, and the error therefore grows with the box.
+///
+/// `extent` is the caller's measurement of the non-inline-box part of the
+/// line; the strut is the reason it is not simply `0 .. line.height`, since a
+/// line can legally contain no text at all and still have a baseline.
+///
+/// ## Known approximation
+///
+/// `VerticalAlign::Percent` resolves against the line box rather than the
+/// element's own `line-height`, matching what `recalculate_line_box` already
+/// does for images so the two agree.
+///
+/// ## Contract
+///
+/// * `line.baseline` must be **line-relative** on entry and is left
+///   line-relative on exit (`convert::inline_root` rebases to
+///   paragraph-absolute afterwards).
+/// * `InlineBoxItem::computed_y` is line-relative on entry and exit.
+/// * All box arithmetic here is in **margin** boxes — that is what
+///   `InlineBoxItem::height` and `baseline_offset` are, and what CSS 2.1
+///   §10.8 aligns for an atomic inline. `computed_y` is written back out as a
+///   *border* box top via `InlineBoxItem::margin_top`, because that is the
+///   edge `render::dispatch_inline_box_content` positions.
+/// * Any `LineItem::Image` present is assumed line-relative and is shifted
+///   with the line; in practice this runs before pseudo-image injection, so
+///   there are none.
+pub fn align_inline_boxes(
+    line: &mut ShapedLine,
+    metrics: &LineFontMetrics,
+    extent: TextLineExtent,
+) {
+    let baseline = line.baseline;
+    let mut line_top = extent.top;
+    let mut line_bottom = extent.bottom;
+
+    // Phase 1: flow-aligned boxes. `Top` / `Bottom` resolve against the final
+    // line box, so they are deferred to phase 2 — same two-phase shape as
+    // `recalculate_line_box` uses for images.
+    let mut positions: Vec<(usize, crate::units::Pt)> = Vec::new();
+    for (idx, item) in line.items.iter().enumerate() {
+        let LineItem::InlineBox(ib) = item else {
+            continue;
+        };
+        // CSS 2.1 §10.8.1: `baseline`, `sub`, `super` and a length/percentage
+        // offset all align the box's *own* baseline, so they start from
+        // `baseline_offset`; `middle`, `text-top` and `text-bottom` align an
+        // edge of the box and start from its top or bottom. Every one of them
+        // is the *margin* box's edge — a margined inline-block hangs from its
+        // margin edge, not from its border.
+        let top = match ib.vertical_align {
+            VerticalAlign::Top | VerticalAlign::Bottom => continue,
+            VerticalAlign::Baseline => baseline - ib.baseline_offset,
+            VerticalAlign::Middle => baseline - metrics.x_height.as_pt() / 2.0 - ib.height / 2.0,
+            VerticalAlign::Sub => baseline + metrics.subscript_offset.as_pt() - ib.baseline_offset,
+            VerticalAlign::Super => {
+                baseline - metrics.superscript_offset.as_pt() - ib.baseline_offset
+            }
+            VerticalAlign::TextTop => baseline - metrics.ascent.as_pt(),
+            VerticalAlign::TextBottom => baseline + metrics.descent.as_pt() - ib.height,
+            VerticalAlign::Length(v) => baseline - v - ib.baseline_offset,
+            VerticalAlign::Percent(p) => {
+                baseline - (extent.bottom - extent.top) * p - ib.baseline_offset
+            }
+        };
+        line_top = line_top.min(top);
+        line_bottom = line_bottom.max(top + ib.height);
+        positions.push((idx, top));
+    }
+
+    // Phase 2: `top` / `bottom` align to the (already expanded) line edges.
+    for (idx, item) in line.items.iter().enumerate() {
+        let LineItem::InlineBox(ib) = item else {
+            continue;
+        };
+        let top = match ib.vertical_align {
+            VerticalAlign::Top => line_top,
+            VerticalAlign::Bottom => line_bottom - ib.height,
+            _ => continue,
+        };
+        line_top = line_top.min(top);
+        line_bottom = line_bottom.max(top + ib.height);
+        positions.push((idx, top));
+    }
+
+    // Phase 3: shift everything so the line box starts at 0 again.
+    let shift = -line_top;
+    line.height = line_bottom - line_top;
+    line.baseline = baseline + shift;
+    for (idx, top) in positions {
+        if let LineItem::InlineBox(ib) = &mut line.items[idx] {
+            // `top` is the margin box's top edge, which is the box the line
+            // arithmetic above works in. `computed_y` is consumed as a
+            // *border* box top, so hand back the inner edge.
+            ib.computed_y = top + shift + ib.margin_top;
+        }
+    }
+    if shift != crate::units::Pt::ZERO {
+        for item in &mut line.items {
+            if let LineItem::Image(img) = item {
+                img.computed_y += shift;
+            }
+        }
+    }
 }
 
 /// Recalculate the line box height and baseline after inline images have been

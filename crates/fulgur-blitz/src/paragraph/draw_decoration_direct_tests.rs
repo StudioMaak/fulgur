@@ -57,6 +57,13 @@ fn make_test_inline_box(visible: bool) -> InlineBoxItem {
         link: None,
         opacity: 1.0,
         visible,
+        // StudioMaak fork fields, absent from the upstream helper this
+        // merged in: a baseline-aligned box with no usable baseline of its
+        // own takes its bottom margin edge (CSS 2.1 §10.8.1), i.e.
+        // `baseline_offset == height`, and carries no margin.
+        vertical_align: VerticalAlign::Baseline,
+        baseline_offset: 20.0_f32.as_pt(),
+        margin_top: crate::units::Pt::ZERO,
     }
 }
 
