@@ -1,5 +1,5 @@
 use crate::paint::RootSpace;
-use fulgur_core::{Error, Result, units::PX_TO_PT};
+use fulgur_core::{Error, Result, info::HeadingInfo, units::PX_TO_PT};
 use krilla::{
     destination::XyzDestination,
     geom::Point,
@@ -64,16 +64,33 @@ pub(super) fn heading_stylesheet() -> &'static str {
      h4 {bookmark-level:4} h5 {bookmark-level:5} h6 {bookmark-level:6}"
 }
 
+/// A point on a page, in pt.
+#[derive(Clone, Copy)]
+struct Position {
+    page: u32,
+    x: f32,
+    y: f32,
+}
+
+impl From<Position> for XyzDestination {
+    fn from(position: Position) -> Self {
+        Self::new(
+            position.page as usize,
+            Point::from_xy(position.x, position.y),
+        )
+    }
+}
+
 fn first_descendant(
     dom: DomView<'_>,
     node: NodeId,
-    positions: &HashMap<NodeId, XyzDestination>,
-) -> Option<XyzDestination> {
+    positions: &HashMap<NodeId, Position>,
+) -> Option<Position> {
     let mut pending: Vec<_> = dom.children(node).collect();
     pending.reverse();
     while let Some(node) = pending.pop() {
         if let Some(position) = positions.get(&node) {
-            return Some(position.clone());
+            return Some(*position);
         }
         let children: Vec<_> = dom.children(node).collect();
         pending.extend(children.into_iter().rev());
@@ -88,8 +105,8 @@ pub(super) struct BookmarkOutline {
     pub(super) open: Vec<bool>,
 }
 
-/// The document outline of a laid-out document.
-pub(super) fn outline(document: &DocumentLayout, collector: BookmarkCollector) -> BookmarkOutline {
+/// The headings of a laid-out document, placed for its outline.
+pub(super) fn place(document: &DocumentLayout, collector: BookmarkCollector) -> OutlineBuilder {
     let mut builder = OutlineBuilder::default();
     for page in document.pages() {
         builder.add_page(&page);
@@ -97,7 +114,12 @@ pub(super) fn outline(document: &DocumentLayout, collector: BookmarkCollector) -
     if let Some(first_page) = document.page(0) {
         builder.add_headings(&first_page, collector);
     }
-    builder.finish()
+    builder
+}
+
+#[cfg(test)]
+fn outline(document: &DocumentLayout, collector: BookmarkCollector) -> BookmarkOutline {
+    place(document, collector).finish()
 }
 
 /// A heading placed in the outline.
@@ -106,7 +128,7 @@ struct Entry {
     node: NodeId,
     level: i32,
     label: String,
-    position: XyzDestination,
+    position: Position,
     closed: bool,
 }
 
@@ -116,8 +138,8 @@ struct Entry {
 /// the first fragment of its descendants, among the pages added so far.
 #[derive(Default)]
 pub(super) struct OutlineBuilder {
-    positions: HashMap<NodeId, XyzDestination>,
-    boxes: HashMap<NodeId, XyzDestination>,
+    positions: HashMap<NodeId, Position>,
+    boxes: HashMap<NodeId, Position>,
     entries: Vec<Entry>,
 }
 
@@ -152,13 +174,12 @@ impl OutlineBuilder {
             else {
                 continue;
             };
-            let position = XyzDestination::new(
-                page.index() as usize,
-                Point::from_xy(point.0 * PX_TO_PT, point.1 * PX_TO_PT),
-            );
-            self.positions
-                .entry(node)
-                .or_insert_with(|| position.clone());
+            let position = Position {
+                page: page.index(),
+                x: point.0 * PX_TO_PT,
+                y: point.1 * PX_TO_PT,
+            };
+            self.positions.entry(node).or_insert(position);
             if fragment.kind() == FragmentKind::Box {
                 self.boxes.entry(node).or_insert(position);
             }
@@ -182,7 +203,7 @@ impl OutlineBuilder {
             let Some(position) = self
                 .boxes
                 .get(&node)
-                .cloned()
+                .copied()
                 .or_else(|| first_descendant(dom, node, &self.positions))
             else {
                 continue;
@@ -198,10 +219,33 @@ impl OutlineBuilder {
         }
     }
 
-    /// Nest the placed headings by level, in source order.
-    pub(super) fn finish(mut self) -> BookmarkOutline {
+    fn sort(&mut self) {
         self.entries
             .sort_by_key(|entry| (entry.source_order, entry.node));
+    }
+
+    /// The placed headings with their elements, in source order. `dom` is the
+    /// document they are from.
+    pub(super) fn headings(&mut self, dom: DomView<'_>) -> Vec<(NodeId, HeadingInfo)> {
+        self.sort();
+        self.entries
+            .iter()
+            .map(|entry| {
+                let mut info = HeadingInfo::default();
+                info.level = entry.level;
+                info.text = entry.label.clone();
+                info.id = dom.attr(entry.node, "id").map(str::to_owned);
+                info.page = entry.position.page + 1;
+                info.x = entry.position.x;
+                info.y = entry.position.y;
+                (entry.node, info)
+            })
+            .collect()
+    }
+
+    /// Nest the placed headings by level, in source order.
+    pub(super) fn finish(mut self) -> BookmarkOutline {
+        self.sort();
         let mut outline = Outline::new();
         let mut open = Vec::new();
         let mut pending: Vec<(i32, OutlineNode)> = Vec::new();
@@ -223,7 +267,10 @@ impl OutlineBuilder {
             }
             // The initial value of `bookmark-state` is `open` (CSS GCPM 3).
             open.push(!entry.closed);
-            pending.push((entry.level, OutlineNode::new(entry.label, entry.position)));
+            pending.push((
+                entry.level,
+                OutlineNode::new(entry.label, entry.position.into()),
+            ));
         }
         while !pending.is_empty() {
             attach(&mut pending, &mut outline);

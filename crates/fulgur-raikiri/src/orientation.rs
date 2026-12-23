@@ -23,18 +23,19 @@ impl Rotations {
     /// not upright.
     pub(crate) fn add(&mut self, page: &Page<'_>) {
         if let Some(degrees) = degrees(page.page_style().page_orientation()) {
-            self.turned.push((self.pages, degrees));
+            self.turned.push((self.pages, i64::from(degrees)));
         }
         self.pages += 1;
     }
 
     /// Set the `/Rotate` of every recorded page of `pdf`. A PDF with no
     /// rotated page is returned unchanged.
-    pub(crate) fn apply(self, pdf: Vec<u8>) -> Result<Vec<u8>> {
+    pub(crate) fn apply(self, pdf: Vec<u8>, ascii_compatible: bool) -> Result<Vec<u8>> {
         if self.turned.is_empty() {
             return Ok(pdf);
         }
-        crate::merge::rewrite(pdf, "rotating pages", |document| {
+        // Rotation changes dictionaries only and adds no content streams.
+        crate::merge::rewrite(pdf, "rotating pages", false, ascii_compatible, |document| {
             let error =
                 |error: flpdf::Error| Error::PdfGeneration(format!("rotating pages: {error}"));
             let pages = flpdf::pages::page_refs(document).map_err(error)?;
@@ -53,7 +54,7 @@ impl Rotations {
 
 /// The clockwise `/Rotate` of `rotation`, or `None` when the page stays
 /// upright. `rotate-left` turns the page counter-clockwise.
-fn degrees(rotation: Option<PageRotation>) -> Option<i64> {
+pub(crate) fn degrees(rotation: Option<PageRotation>) -> Option<u32> {
     match rotation? {
         PageRotation::RotateLeft => Some(270),
         PageRotation::RotateRight => Some(90),
@@ -76,7 +77,7 @@ mod tests {
     #[test]
     fn no_rotation_leaves_the_pdf_untouched() {
         let pdf = b"not a pdf".to_vec();
-        assert_eq!(Rotations::default().apply(pdf.clone()).unwrap(), pdf);
+        assert_eq!(Rotations::default().apply(pdf.clone(), false).unwrap(), pdf);
     }
 
     #[test]
@@ -85,6 +86,6 @@ mod tests {
             pages: 1,
             turned: vec![(0, 90)],
         };
-        assert!(rotations.apply(b"not a pdf".to_vec()).is_err());
+        assert!(rotations.apply(b"not a pdf".to_vec(), false).is_err());
     }
 }

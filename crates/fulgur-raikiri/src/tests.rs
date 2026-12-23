@@ -177,11 +177,16 @@ fn already_aborted_layout_returns_aborted() {
     // An aborted layout has nothing to draw.
     assert!(matches!(
         draw(
-            status,
-            &RenderResources::new(),
+            LaidOut {
+                status,
+                resources: &RenderResources::new(),
+                collector: Default::default(),
+                document_url: &url::Url::from_file_path(path.canonicalize().unwrap()).unwrap(),
+                generated: Default::default(),
+            },
             &Config::default(),
-            bookmarks::BookmarkCollector::default(),
-            &url::Url::from_file_path(path.canonicalize().unwrap()).unwrap(),
+            Default::default(),
+            None,
         ),
         Err(Error::Layout(_))
     ));
@@ -1378,9 +1383,9 @@ fn double_border_fallback_uses_each_side_width() {
 fn body_overflow_clips_when_the_root_overflow_is_not_visible() {
     let html = |root: &str, height: &str| {
         format!(
-            "<style>@page {{ size: 300px 200px; margin: 20px }} html {{ {root} }} \
+            "<!doctype html><style>@page {{ size: 300px 200px; margin: 20px }} html {{ {root} }} \
              body {{ margin: 0; border: 5px solid black; overflow: hidden; {height} }}</style>\
-             <p style=\"background-color: blue; height: 100px\"></p>"
+             <p style=\"background-color: blue; height: 100px; margin: 0\"></p>"
         )
     };
     // With a visible root, the body's overflow goes to the page.
@@ -1487,6 +1492,64 @@ fn assert_margins(actual: [f32; 4], expected: [f32; 4]) {
 
 /// 20mm, Fulgur's default margin, in CSS px.
 const DEFAULT_MARGIN_PX: f32 = 20.0 * 96.0 / 25.4;
+
+#[test]
+fn print_queries_use_the_configured_sheet_in_both_render_modes() {
+    for (size, landscape, query) in [
+        (
+            PageSize::A4,
+            false,
+            "(width: 21cm) and (height: 29.7cm) and (width < 794px)",
+        ),
+        (
+            PageSize::custom(210.0, 297.0),
+            false,
+            "(min-width: 210mm) and (max-width: 210mm)",
+        ),
+        (
+            PageSize::custom(80.0, 180.0),
+            false,
+            "(width: 80mm) and (height: 180mm)",
+        ),
+        (PageSize::A3, true, "(width: 420mm) and (height: 297mm)"),
+        (
+            PageSize::A3.landscape(),
+            false,
+            "(width: 420mm) and (height: 297mm)",
+        ),
+        (
+            PageSize::A4.landscape(),
+            false,
+            "(width: 297mm) and (height: 210mm)",
+        ),
+        (
+            PageSize::A4.landscape(),
+            true,
+            "(width: 210mm) and (height: 297mm)",
+        ),
+        (
+            PageSize::LETTER,
+            false,
+            "(width: 8.5in) and (width: 21.59cm) and (width: 215.9mm)",
+        ),
+    ] {
+        let config = Config::builder()
+            .page_size(size)
+            .landscape(landscape)
+            .build();
+        let (_dir, path) = input(&format!(
+            "<style>@media print and {query} {{
+                p {{ break-before: page }}
+            }}</style><div>First</div><p>Second</p>"
+        ));
+        let batch = render(&path, &config).unwrap();
+        let streamed = render_streaming(&path, &config, &RenderOptions::default()).unwrap();
+        for (mode, bytes) in [("batch", batch), ("stream", streamed)] {
+            let pdf = lopdf::Document::load_mem(&bytes).unwrap();
+            assert_eq!(pdf.get_pages().len(), 2, "{mode} at {query}");
+        }
+    }
+}
 
 #[test]
 fn config_supplies_page_size_and_margins_without_page_rules() {
@@ -1830,6 +1893,8 @@ mod metadata_tests;
 mod navigation_tests;
 
 mod html_input_tests;
+mod info_tests;
+mod page_total_tests;
 
 mod bookmark_tests;
 
@@ -1877,16 +1942,35 @@ fn margin_boxes_draw_their_backgrounds_borders_and_text_on_each_page() {
         second.split_whitespace().collect::<Vec<_>>(),
         ["p.2", "two"]
     );
-    // The margin box text is clipped to its border box (the 220 x 40 px
-    // top-center strip of the first page).
-    assert!(
-        clip_bounds(&operations).iter().any(|bounds| bounds
-            .iter()
-            .zip([40.0, 0.0, 260.0, 40.0])
-            .all(|(value, expected)| (value - expected).abs() < 0.01)),
-        "{:?}",
-        clip_bounds(&operations)
-    );
+}
+
+// spec: https://www.w3.org/TR/css-page-3/#margin-dimension
+// `overflow` applies to margin boxes, and its initial value is `visible`.
+#[test]
+fn margin_box_content_overflows_unless_the_box_clips_it() {
+    // The 220 x 40 px top-center strip.
+    let strip = |operations: &[lopdf::content::Operation]| {
+        clip_bounds(operations).iter().any(|bounds| {
+            bounds
+                .iter()
+                .zip([40.0, 0.0, 260.0, 40.0])
+                .all(|(value, expected)| (value - expected).abs() < 0.01)
+        })
+    };
+    for content in ["'text'", "element(hdr)"] {
+        let html = |overflow: &str| {
+            format!(
+                "<style>@page {{ size: 300px 200px; margin: 40px; \
+                   @top-center {{ content: {content}; {overflow} }} }} \
+                 .hdr {{ position: running(hdr); width: 240px; background: rgb(0, 128, 0) }}\
+                 </style><div class=hdr>header</div><p>body</p>"
+            )
+        };
+        let (_, visible) = operations(&html(""));
+        assert!(!strip(&visible), "{content}: {:?}", clip_bounds(&visible));
+        let (_, hidden) = operations(&html("overflow: hidden"));
+        assert!(strip(&hidden), "{content}: {:?}", clip_bounds(&hidden));
+    }
 }
 
 /// The `cm` operands of `operations` that come before a fill in `color`,
@@ -2025,10 +2109,11 @@ fn bundled_css_beats_the_default_in_a_layer_or_at_zero_specificity() {
         let names = with_layout(
             Source::File(&path),
             &Config::default(),
-            &options,
+            &Renderer::new(options).unwrap(),
             LayoutConfig::default(),
-            |status, _, _, _| {
-                let LayoutStatus::Completed(result) = status else {
+            false,
+            |laid_out| {
+                let LayoutStatus::Completed(result) = laid_out.status else {
                     panic!("expected a completed layout");
                 };
                 Ok(families(&result.page(0).unwrap(), "plain"))
@@ -2126,4 +2211,78 @@ fn gradient_tile_sizes_resolve_against_the_positioning_area() {
         assert_close(&coords.unwrap(), &[20.0, 35.0, 280.0, 35.0]);
         assert!(tiling_steps(&pdf).is_empty(), "{size}");
     }
+}
+
+/// The `MediaBox` width and height of every page of `pdf`, in order.
+fn pdf_page_sizes(pdf: &[u8]) -> Vec<(f32, f32)> {
+    let doc = lopdf::Document::load_mem(pdf).expect("a readable PDF");
+    doc.get_pages()
+        .values()
+        .map(|&id| {
+            let page = doc.get_dictionary(id).expect("a page dictionary");
+            let media_box = page
+                .get(b"MediaBox")
+                .and_then(lopdf::Object::as_array)
+                .expect("a MediaBox");
+            let n = |i: usize| media_box[i].as_float().expect("a number");
+            (n(2) - n(0), n(3) - n(1))
+        })
+        .collect()
+}
+
+#[test]
+fn page_layout_reports_the_pages_render_paints() {
+    let html = format!(
+        "<style>@page {{ size: 300px 200px; margin: 20px }} \
+         @page :first {{ size: 400px 300px; margin: 10px 30px }} \
+         body {{ margin:0 }} p {{ margin:0; height:30px }}</style>{}",
+        "<p>line</p>".repeat(20)
+    );
+    let config = Config::default();
+    let options = RenderOptions::default();
+    let layout = page_layout_html_with_options(&html, None, &config, &options).expect("a layout");
+    let pdf = render_html_with_options(&html, None, &config, &options).expect("PDF bytes");
+    let sizes = pdf_page_sizes(&pdf);
+    assert!(layout.page_count() >= 2, "needs several pages");
+    assert_eq!(layout.page_count(), sizes.len());
+    for (page, &(width, height)) in layout.pages.iter().zip(&sizes) {
+        assert_eq!((page.size.width, page.size.height), (width, height));
+    }
+    // 400 x 300 CSS px is 300 x 225 pt; 10px is 7.5pt and 30px is 22.5pt.
+    let first = layout.pages[0];
+    assert_eq!((first.size.width, first.size.height), (300.0, 225.0));
+    assert_eq!((first.margin.top, first.margin.left), (7.5, 22.5));
+    let second = layout.pages[1];
+    assert_eq!((second.size.width, second.size.height), (225.0, 150.0));
+    assert_eq!(second.margin.top, 15.0);
+}
+
+#[test]
+fn page_layout_uses_the_configured_page_size() {
+    let config = Config::builder().page_size(PageSize::A5).build();
+    let layout =
+        page_layout_html_with_options("<p>x</p>", None, &config, &RenderOptions::default())
+            .expect("a layout");
+    assert_eq!(layout.page_count(), 1);
+    let size = layout.pages[0].size;
+    assert!((size.width - PageSize::A5.width).abs() < 0.01, "{size:?}");
+    assert!((size.height - PageSize::A5.height).abs() < 0.01, "{size:?}");
+}
+
+#[test]
+fn page_layout_rejects_an_invalid_config() {
+    let mut config = Config::default();
+    config.page_size.width = f32::NAN;
+    assert!(
+        page_layout_html_with_options("<p>x</p>", None, &config, &RenderOptions::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn page_layout_rejects_metadata_render_rejects() {
+    let config = Config::builder().creation_date("not a date").build();
+    let options = RenderOptions::default();
+    assert!(render_html_with_options("<p>x</p>", None, &config, &options).is_err());
+    assert!(page_layout_html_with_options("<p>x</p>", None, &config, &options).is_err());
 }

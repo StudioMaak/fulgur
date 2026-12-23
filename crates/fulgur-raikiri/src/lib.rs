@@ -1,15 +1,18 @@
-//! Raikiri layout backend for Fulgur's development CLI.
+//! Raikiri layout backend for Fulgur.
 //!
 //! The input is a file path or an HTML string and the output is PDF bytes. Drawing covers page
 //! geometry, box backgrounds and borders, text, and resolved images. No other backend is used
 //! as a fallback.
 
 use fulgur_core::units::F32Units;
-use fulgur_core::{AssetBundle, Config, Error, Result};
+use fulgur_core::{
+    AssetBundle, Config, Error, InfoOptions, Margin, PageGeometry, PageLayout, PageSize,
+    RenderInfo, RenderOutput, Result,
+};
 pub use raikiri_html::SvgRendering;
 use raikiri_html::{
-    LayoutConfig, LayoutOptions, LayoutStatus, PageDefaults, RenderResources, layout,
-    parse_html_with_resources,
+    DocumentLayout, LayoutConfig, LayoutOptions, LayoutStatus, MediaContext, MediaType,
+    PageDefaults, RenderResources, layout, parse_html_with_resources,
 };
 use raikiri_traits::PageBox;
 use std::borrow::Cow;
@@ -46,6 +49,151 @@ impl Default for RenderOptions<'_> {
     }
 }
 
+/// A reusable renderer for documents with the same immutable asset bundle.
+/// Font registration is shared. Each call creates its own document, image
+/// resolver, web font layer and PDF caches.
+pub struct Renderer<'a> {
+    options: RenderOptions<'a>,
+    fonts: Option<raikiri_html::RenderFonts>,
+    settings: krilla::SerializeSettings,
+}
+
+impl<'a> Renderer<'a> {
+    /// Register the bundled fonts once.
+    ///
+    /// # Errors
+    /// Returns an asset error if the font configuration is invalid.
+    pub fn new(options: RenderOptions<'a>) -> Result<Self> {
+        Ok(Self {
+            fonts: assets::fonts(&options)?,
+            settings: Default::default(),
+            options,
+        })
+    }
+
+    /// Set the PDF serialization options for each document.
+    /// Rendering rejects settings incompatible with tagging or PDF/UA.
+    /// ASCII-compatible output cannot be combined with page rotation or
+    /// streaming that requires merging deferred page content.
+    #[must_use]
+    pub fn with_serialize_settings(mut self, settings: krilla::SerializeSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    fn pdf_settings(&self, config: &Config) -> Result<krilla::SerializeSettings> {
+        use krilla::configure::{Configuration, Validator};
+        let mut settings = self.settings.clone();
+        let requested = settings.configuration;
+        if config.effective_tagging() && !settings.enable_tagging {
+            return Err(Error::Other(
+                "PDF tagging is requested but serialize settings disable tagging".into(),
+            ));
+        }
+        if config.pdf_ua {
+            if !settings.xmp_metadata {
+                return Err(Error::Other("PDF/UA requires XMP metadata".into()));
+            }
+            if !matches!(requested.validator(), Validator::None | Validator::UA1) {
+                return Err(Error::Other(
+                    "PDF/UA cannot be combined with a PDF/A validator".into(),
+                ));
+            }
+            settings.configuration =
+                Configuration::new_with(Validator::UA1, requested.version())
+                    .ok_or_else(|| Error::Other("PDF/UA-1 requires PDF 1.7 or earlier".into()))?;
+        } else if requested.validator() == Validator::UA1 {
+            return Err(Error::Other(
+                "the PDF/UA validator requires pdf_ua(true)".into(),
+            ));
+        } else if !config.effective_tagging()
+            && matches!(
+                requested.validator(),
+                Validator::A1_A | Validator::A2_A | Validator::A3_A
+            )
+        {
+            return Err(Error::Other(
+                "the selected PDF/A validator requires tagging".into(),
+            ));
+        }
+        Ok(settings)
+    }
+
+    /// Render a file with the prepared fonts.
+    ///
+    /// # Errors
+    /// Returns the errors of [`render_with_options`].
+    pub fn render(&self, input: &Path, config: &Config) -> Result<Vec<u8>> {
+        validate_render(config)?;
+        render_source(Source::File(input), config, self)
+    }
+
+    /// Render an in-memory document with the prepared fonts.
+    ///
+    /// # Errors
+    /// Returns the errors of [`render_html_with_options`].
+    pub fn render_html(
+        &self,
+        html: &str,
+        base_dir: Option<&Path>,
+        config: &Config,
+    ) -> Result<Vec<u8>> {
+        validate_render(config)?;
+        render_source(Source::Html { html, base_dir }, config, self)
+    }
+
+    /// Render an in-memory document and return what is known about the PDF
+    /// with it: pages, element positions, headings, links and warnings.
+    ///
+    /// # Errors
+    /// Returns the errors of [`render_html_with_options`]. Attaching the
+    /// information fails when the serialization settings ask for a PDF/A
+    /// version that does not allow it.
+    pub fn render_html_with_info(
+        &self,
+        html: &str,
+        base_dir: Option<&Path>,
+        config: &Config,
+        info: InfoOptions,
+    ) -> Result<RenderOutput> {
+        validate_render(config)?;
+        let source = Source::Html { html, base_dir };
+        let (pdf, info) = render_drawn(source, config, self, Some(info))?;
+        let info = info.ok_or_else(|| Error::Other("no render information was made".into()))?;
+        Ok(RenderOutput::new(pdf, info))
+    }
+
+    /// Stream a file with the prepared fonts.
+    ///
+    /// # Errors
+    /// Returns the errors of [`render_streaming`].
+    pub fn render_streaming(&self, input: &Path, config: &Config) -> Result<Vec<u8>> {
+        stream::validate_stream(config)?;
+        stream::render_prepared(input, config, self)
+    }
+
+    /// Stream generated HTML into layout, resolving assets under `base_dir`.
+    /// The producer writes UTF-8 and must propagate write errors.
+    ///
+    /// # Errors
+    /// Returns producer errors and the errors of [`render_streaming`].
+    pub fn render_generated_streaming(
+        &self,
+        base_dir: Option<&Path>,
+        config: &Config,
+        produce: impl FnOnce(&mut dyn std::io::Write) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        stream::validate_stream(config)?;
+        stream::render_generated(Source::Html { html: "", base_dir }, config, self, produce)
+    }
+}
+
+fn validate_render(config: &Config) -> Result<()> {
+    config.validate()?;
+    metadata::build(config, None, None)?;
+    Ok(())
+}
+
 /// Read, lay out, and paint an HTML file using default rendering resources.
 ///
 /// Page settings act as CSS defaults unless marked explicit in the config.
@@ -62,14 +210,15 @@ pub fn render(input: &Path, config: &Config) -> Result<Vec<u8>> {
 /// The same resources remain alive throughout parsing, layout, and painting.
 ///
 /// # Errors
-/// Returns an asset error for invalid fonts or disabling system fonts without
-/// a bundled font; other errors match [`render`].
+/// Returns an asset error for invalid fonts or text without a usable face
+/// when system fonts are disabled. Other errors match [`render`].
 pub fn render_with_options(
     input: &Path,
     config: &Config,
     options: &RenderOptions<'_>,
 ) -> Result<Vec<u8>> {
-    render_source(Source::File(input), config, options)
+    validate_render(config)?;
+    render_source(Source::File(input), config, &Renderer::new(*options)?)
 }
 
 /// Lay out and paint an HTML string using default rendering resources.
@@ -97,24 +246,101 @@ pub fn render_html_with_options(
     config: &Config,
     options: &RenderOptions<'_>,
 ) -> Result<Vec<u8>> {
-    render_source(Source::Html { html, base_dir }, config, options)
+    validate_render(config)?;
+    render_source(
+        Source::Html { html, base_dir },
+        config,
+        &Renderer::new(*options)?,
+    )
 }
 
-fn render_source(
-    source: Source<'_>,
+/// Lay out an HTML string and report its pages, without painting a PDF.
+///
+/// The pages and their page boxes are the ones
+/// [`render_html_with_options`] paints with the same arguments: the page
+/// count and each page's `MediaBox` size and resolved margins, in PDF
+/// points. A page that `page-orientation` turns is reported before the
+/// turn: the PDF shows it through the page's `/Rotate` entry, which this
+/// summary does not carry.
+///
+/// # Errors
+/// Returns the configuration, metadata, input and layout errors
+/// [`render_html_with_options`] returns, including a layout that did not
+/// complete. Checks that need the painted document, such as the document
+/// language PDF/UA requires, are not made.
+pub fn page_layout_html_with_options(
+    html: &str,
+    base_dir: Option<&Path>,
     config: &Config,
     options: &RenderOptions<'_>,
-) -> Result<Vec<u8>> {
-    config.validate()?;
-    metadata::build(config, None, None)?;
+) -> Result<PageLayout> {
+    validate_render(config)?;
+    with_layout(
+        Source::Html { html, base_dir },
+        config,
+        &Renderer::new(*options)?,
+        LayoutConfig::default(),
+        config.effective_bookmarks(),
+        |laid_out| Ok(page_layout(&completed(laid_out.status)?)),
+    )
+}
+
+/// The page boxes of `document`, in PDF points.
+fn page_layout(document: &DocumentLayout) -> PageLayout {
+    let pt = |px: f32| px.as_px().in_pt().to_f32();
+    PageLayout::new(
+        document
+            .pages()
+            .map(|page| {
+                let geometry = page.geometry();
+                let (page_box, margins) = (geometry.page_box, geometry.margins);
+                PageGeometry::new(
+                    PageSize {
+                        width: pt(page_box.width),
+                        height: pt(page_box.height),
+                    },
+                    Margin {
+                        top: pt(margins.top),
+                        right: pt(margins.right),
+                        bottom: pt(margins.bottom),
+                        left: pt(margins.left),
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The document of a completed layout.
+fn completed(status: LayoutStatus) -> Result<DocumentLayout> {
+    // `LayoutStatus` is non-exhaustive; anything but a completed layout,
+    // including an abort, leaves no pages to draw.
+    let LayoutStatus::Completed(document) = status else {
+        return Err(Error::Layout(
+            "Raikiri layout was aborted or did not complete".into(),
+        ));
+    };
+    Ok(document)
+}
+
+fn render_source(source: Source<'_>, config: &Config, renderer: &Renderer<'_>) -> Result<Vec<u8>> {
+    Ok(render_drawn(source, config, renderer, None)?.0)
+}
+
+fn render_drawn(
+    source: Source<'_>,
+    config: &Config,
+    renderer: &Renderer<'_>,
+    info: Option<InfoOptions>,
+) -> Result<(Vec<u8>, Option<RenderInfo>)> {
+    let settings = renderer.pdf_settings(config)?;
     with_layout(
         source,
         config,
-        options,
+        renderer,
         LayoutConfig::default(),
-        |status, resources, collector, document_url| {
-            draw(status, resources, config, collector, document_url)
-        },
+        config.effective_bookmarks() || info.is_some(),
+        |laid_out| draw(laid_out, config, settings, info),
     )
 }
 
@@ -159,31 +385,53 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Draw a layout result as PDF bytes.
+/// Draw a layout result as PDF bytes, with its information when `info` asks
+/// for it.
 fn draw(
-    status: LayoutStatus,
-    resources: &RenderResources<'_>,
+    laid_out: LaidOut<'_, '_>,
     config: &Config,
-    collector: bookmarks::BookmarkCollector,
-    document_url: &url::Url,
-) -> Result<Vec<u8>> {
-    // `LayoutStatus` is non-exhaustive; anything but a completed layout,
-    // including an abort, leaves no pages to draw.
-    let LayoutStatus::Completed(document) = status else {
-        return Err(Error::Layout(
-            "Raikiri layout was aborted or did not complete".into(),
-        ));
-    };
+    settings: krilla::SerializeSettings,
+    info: Option<InfoOptions>,
+) -> Result<(Vec<u8>, Option<RenderInfo>)> {
+    let document = completed(laid_out.status)?;
     let want_bookmarks = config.effective_bookmarks();
-    let bookmarks = if want_bookmarks {
-        bookmarks::outline(&document, collector)
-    } else {
-        bookmarks::BookmarkOutline::default()
+    let page_total = page_total::PageTotal::new(&document, laid_out.generated);
+    let mut bookmarks = bookmarks::BookmarkOutline::default();
+    let mut headings = Vec::new();
+    let mut warnings = Vec::new();
+    if want_bookmarks || info.is_some() {
+        let mut placed = bookmarks::place(&document, laid_out.collector);
+        if let Some(page) = document.page(0) {
+            for (node, heading) in placed.headings(page.dom()) {
+                warnings.extend(page_total.heading_warning(page.dom(), node, &heading));
+                headings.push(heading);
+            }
+        }
+        if want_bookmarks {
+            bookmarks = placed.finish();
+        }
+    }
+    let ascii_compatible = settings.ascii_compatible;
+    let options = paint::PaintOptions {
+        settings,
+        outline: want_bookmarks.then_some(bookmarks.outline),
+        page_total,
+        warnings,
+        embed_info: info.is_some_and(|info| info.embed),
+        info: info.map(|_| info::of_layout(&document, headings)),
     };
-    let outline = want_bookmarks.then_some(bookmarks.outline);
-    let (pdf, rotations) =
-        paint::paint_document(&document, resources, config, outline, document_url)?;
-    rotations.apply(bookmarks::apply_open_state(pdf, &bookmarks.open)?)
+    let painted = paint::paint_document(
+        &document,
+        laid_out.resources,
+        config,
+        laid_out.document_url,
+        options,
+    )?;
+    let pdf = painted.rotations.apply(
+        bookmarks::apply_open_state(painted.pdf, &bookmarks.open)?,
+        ascii_compatible,
+    )?;
+    Ok((pdf, painted.info))
 }
 
 #[cfg(test)]
@@ -191,29 +439,33 @@ fn layout_file(input: &Path, config: &Config, layout_config: LayoutConfig) -> Re
     with_layout(
         Source::File(input),
         config,
-        &RenderOptions::default(),
+        &Renderer::new(RenderOptions::default())?,
         layout_config,
-        |status, _resources, _collector, _document_url| Ok(status),
+        config.effective_bookmarks(),
+        |laid_out| Ok(laid_out.status),
     )
 }
 
+/// Lay `source` out and pass the result to `consume`. `headings` collects the
+/// headings.
 fn with_layout<T>(
     source: Source<'_>,
     config: &Config,
-    options: &RenderOptions<'_>,
+    renderer: &Renderer<'_>,
     layout_config: LayoutConfig,
-    consume: impl FnOnce(
-        LayoutStatus,
-        &RenderResources<'_>,
-        bookmarks::BookmarkCollector,
-        &url::Url,
-    ) -> Result<T>,
+    headings: bool,
+    consume: impl FnOnce(LaidOut<'_, '_>) -> Result<T>,
 ) -> Result<T> {
-    with_resources(source, config, options, |resources, document_url| {
+    let options = &renderer.options;
+    let mut stylesheets = vec![page_total::STAND_IN_STYLESHEET];
+    if headings {
+        stylesheets.push(bookmarks::heading_stylesheet());
+    }
+    let consume = |resources: &RenderResources<'_>, document_url: &url::Url| {
         let html = source.html()?;
         let document = parse_html_with_resources(html.as_ref(), resources)
             .map_err(|error| Error::Layout(error.to_string()))?;
-        let registrations = if config.effective_bookmarks() {
+        let registrations = if headings {
             bookmarks::registrations()
         } else {
             Vec::new()
@@ -223,36 +475,48 @@ fn with_layout<T>(
             .resources(resources)
             .svg_rendering(options.svg_rendering)
             .svg_raster_scale(options.svg_raster_scale);
-        if config.effective_bookmarks() {
+        if headings {
             layout_options = layout_options.consumer_properties(&registrations, &mut collector);
         }
-        let status = layout(
-            &document,
-            page_defaults(config),
-            layout_config,
-            layout_options,
-        )
-        .map_err(|error| Error::Layout(error.to_string()))?;
-        consume(status, resources, collector, document_url)
-    })
+        let defaults = page_defaults(config);
+        let layout_config = print_layout_config(config, layout_config);
+        let status = layout(&document, defaults, layout_config, layout_options)
+            .map_err(|error| Error::Layout(error.to_string()))?;
+        consume(LaidOut {
+            status,
+            resources,
+            collector,
+            document_url,
+            generated: page_total::Generated::of(&document),
+        })
+    };
+    with_resources(source, config, renderer, &stylesheets, consume)
 }
 
-/// Build the parse and layout resources for `source` and pass them to
-/// `consume` with the URL of the document.
+/// A laid-out document with what drawing it needs.
+struct LaidOut<'a, 'r> {
+    status: LayoutStatus,
+    resources: &'a RenderResources<'r>,
+    collector: bookmarks::BookmarkCollector,
+    document_url: &'a url::Url,
+    generated: page_total::Generated,
+}
+
+/// Build the resources for `source` and pass them to `consume` with the URL
+/// of the document. `stylesheets` have the user origin and come before those
+/// of the bundle.
 fn with_resources<T>(
     source: Source<'_>,
     config: &Config,
-    options: &RenderOptions<'_>,
+    renderer: &Renderer<'_>,
+    stylesheets: &[&str],
     consume: impl FnOnce(&RenderResources<'_>, &url::Url) -> Result<T>,
 ) -> Result<T> {
-    let fonts = assets::fonts(options)?;
+    let options = &renderer.options;
+    let fonts = renderer.fonts.clone();
     let (files, document_url) = source.files()?;
     let network = bundle::Sandbox::new(options.assets, files);
-    let images = raikiri_net::ImageResolver::new(network.clone());
-    let resolver = images::OptionalImages(&images);
     let mut resources = RenderResources::new()
-        .replaced_resolver(&resolver)
-        .image_pixel_source(&images)
         .stylesheet(DEFAULT_FONT_STYLESHEET)
         .stylesheet(page_stylesheet(config))
         .network_provider(&network)
@@ -265,8 +529,8 @@ fn with_resources<T>(
         // device pixel per CSS pixel; layout, painting and streaming all build
         // their resources here, so they agree on the snapped widths.
         .border_width_device_scale(Some(1.0));
-    if config.effective_bookmarks() {
-        resources = resources.stylesheet(bookmarks::heading_stylesheet());
+    for css in stylesheets {
+        resources = resources.stylesheet(*css);
     }
     if let Some(bundle) = options.assets {
         for css in &bundle.css {
@@ -276,6 +540,14 @@ fn with_resources<T>(
     if let Some(fonts) = fonts {
         resources = resources.fonts(fonts);
     }
+    let images = raikiri_net::ImageResolver::new_with_svg_fonts(
+        network.clone(),
+        std::sync::Arc::new(resources.svg_fonts()),
+    );
+    let resolver = images::OptionalImages(&images);
+    let resources = resources
+        .replaced_resolver(&resolver)
+        .image_pixel_source(&images);
     consume(&resources, &document_url)
 }
 
@@ -306,7 +578,39 @@ fn page_defaults(config: &Config) -> PageDefaults {
     let mut page_box = PageBox::new();
     page_box.width = size.width.as_pt().in_px().to_f32();
     page_box.height = size.height.as_pt().in_px().to_f32();
-    PageDefaults::builder().page_box(page_box).build()
+    let mut defaults = PageDefaults::builder().page_box(page_box);
+    // An explicit size is already oriented in the user stylesheet.
+    if config.overrides.landscape && config.landscape && !config.overrides.page_size {
+        defaults = defaults.orientation_override(raikiri_html::PageOrientation::Landscape);
+    }
+    defaults.build()
+}
+
+// Print queries use the selected sheet before margins or authored page rules.
+// Raikiri keeps this viewport independent of the layout's page defaults.
+fn print_layout_config(config: &Config, mut layout: LayoutConfig) -> LayoutConfig {
+    // The historical A4 and A3 page boxes use point values rounded to
+    // hundredths. Recover their nominal dimensions for queries only.
+    let size = configured_page_size(config);
+    let landscape = size.width > size.height;
+    let size = if landscape { size.landscape() } else { size };
+    let (width, height) = if size == PageSize::A4 {
+        (210.0 * 96.0 / 25.4, 297.0 * 96.0 / 25.4)
+    } else if size == PageSize::A3 {
+        (297.0 * 96.0 / 25.4, 420.0 * 96.0 / 25.4)
+    } else {
+        (
+            size.width.as_pt().in_px().to_f32(),
+            size.height.as_pt().in_px().to_f32(),
+        )
+    };
+    let (width, height) = if landscape {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    layout.media_context = MediaContext::with_fractional_viewport(MediaType::Print, width, height);
+    layout
 }
 
 fn configured_page_size(config: &Config) -> fulgur_core::PageSize {
@@ -326,11 +630,6 @@ fn configured_page_size(config: &Config) -> fulgur_core::PageSize {
 /// `size: auto` and an orientation alone also resolve against it. A field
 /// marked in [`Config::overrides`] is declared `!important`, and important
 /// user declarations beat every author declaration (CSS Cascade 4 §6.2).
-///
-/// One case still differs from the Blitz backend: a landscape-only override
-/// keeps a document size that names an orientation or dimensions as
-/// declared, because CSS cannot override the orientation of a size it does
-/// not name.
 fn page_stylesheet(config: &Config) -> String {
     let margin = config.margin;
     let margin_priority = important(config.overrides.margin);
@@ -366,8 +665,10 @@ mod bookmarks;
 
 mod tagging;
 
+mod info;
 mod merge;
 mod orientation;
+mod page_total;
 mod stream;
 
 pub use stream::render_streaming;

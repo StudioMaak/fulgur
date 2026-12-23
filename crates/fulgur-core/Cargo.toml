@@ -1,6 +1,6 @@
 [package]
 name = "fulgur-core"
-version = "0.41.0"
+version = "0.45.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,13 +15,14 @@ categories = ["text-processing"]
 # added here: this crate is shared by every layout backend.
 [dependencies]
 krilla = "0.7.0"
-woff2-patched = "0.4"
+wuff = { version = "0.2.9", default-features = false, features = ["brotli"] }
 thiserror = "2"
 minijinja = { version = "=2.24.0", features = ["unstable_machinery"] }
 log = "0.4"
 lopdf = "0.45"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 # WASM (wasm32-unknown-unknown) build support: pulled in transitively by lopdf/rand.
 # Feature unification propagates `wasm_js` to the lopdf-side dependency so the
@@ -33,4 +34,3 @@ getrandom = { version = "0.4", default-features = false, features = ["wasm_js"] 
 
 [dev-dependencies]
 tempfile = "3.27.0"
-serde_json = "1"

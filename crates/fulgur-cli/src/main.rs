@@ -1,11 +1,29 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use fulgur::asset::AssetBundle;
 use fulgur::config::{Margin, PageSize};
 use fulgur::engine::Engine;
+use fulgur::info::{self, InfoOptions, RenderOutput};
+use fulgur::{Backend, EngineExt};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod plugin;
+
+/// Layout engine selectable with `fulgur render --engine`.
+///
+/// Both values exist in every build so the flag always parses; selecting
+/// `raikiri` in a build without the feature is rejected at run time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum EngineChoice {
+    Blitz,
+    Raikiri,
+}
+
+enum RenderInput<'a> {
+    Html(String),
+    Template,
+    Stream(&'a Path),
+}
 
 /// Forwards `log::warn!` / `log::error!` from `fulgur` (e.g. the unknown
 /// CSS page-size keyword diagnostic in `gcpm::page_settings`) to stderr.
@@ -47,111 +65,10 @@ fn init_logging() {
     }
 }
 
-/// Isolate the real stdout from noise emitted by the render pipeline so that
-/// PDF bytes written to stdout (`-o -`) cannot be corrupted by incidental
-/// output from dependencies.
-///
-/// `blitz-html` prints `println!("ERROR: {msg}")` for every non-fatal
-/// html5ever parse error in its `TreeSink::finish` implementation. When fulgur
-/// renders to stdout, those messages would be written before the PDF bytes,
-/// producing a file that does not start with `%PDF-` and is therefore invalid.
-///
-/// The isolator duplicates fd 1 (real stdout), remaps fd 1 to fd 2 (stderr)
-/// so any stray `println!` goes to stderr where the user can see it, and
-/// writes PDF bytes directly to the saved fd via `libc::write`. On Drop the
-/// real stdout is restored.
-///
-/// This is safe because the CLI is strictly single-threaded during the render
-/// phase — unlike the previous `suppress_stdout` helper inside `blitz_adapter`
-/// which was shared by multi-threaded library callers and had a race in its
-/// `dup2` manipulation (see
-/// `docs/plans/2026-04-11-blitz-thread-safety-investigation.md`).
 #[cfg(unix)]
-struct StdoutIsolator {
-    saved_fd: libc::c_int,
-}
-
+mod stdout;
 #[cfg(unix)]
-impl StdoutIsolator {
-    /// Install the isolator. Returns `None` if either `dup(1)` or `dup2(2, 1)`
-    /// fails, in which case the caller should fall back to an unisolated
-    /// write.
-    fn install() -> Option<Self> {
-        use std::io::Write;
-        // Flush any pending stdout buffers before redirecting so nothing is
-        // left in std's userland buffer pointing at the old fd.
-        let _ = std::io::stdout().flush();
-
-        let saved = unsafe { libc::dup(1) };
-        if saved < 0 {
-            return None;
-        }
-        if unsafe { libc::dup2(2, 1) } < 0 {
-            unsafe { libc::close(saved) };
-            return None;
-        }
-        Some(Self { saved_fd: saved })
-    }
-
-    /// Write the given bytes to the saved real stdout fd, bypassing the
-    /// process-wide fd 1 (which is currently pointing at stderr).
-    ///
-    /// Retries on `EINTR` to match the semantics of
-    /// `std::io::Write::write_all`, which we are replacing at the syscall
-    /// level. Without this, a signal delivered mid-write (e.g. `SIGWINCH`
-    /// on terminal resize, `SIGCHLD` from a child process, or a timer
-    /// signal) would surface as a spurious `Interrupted system call`
-    /// failure. A `0`-byte return on a non-empty buffer is treated as
-    /// `WriteZero` to prevent an infinite loop.
-    fn write_all(&self, mut data: &[u8]) -> std::io::Result<()> {
-        while !data.is_empty() {
-            let written = unsafe {
-                libc::write(
-                    self.saved_fd,
-                    data.as_ptr() as *const libc::c_void,
-                    data.len(),
-                )
-            };
-            if written < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if written == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "libc::write returned 0 bytes for a non-empty buffer",
-                ));
-            }
-            data = &data[written as usize..];
-        }
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-impl Drop for StdoutIsolator {
-    fn drop(&mut self) {
-        // Flush any bytes still sitting in Rust's `io::Stdout` buffer while
-        // fd 1 is still pointing at stderr. `io::Stdout` is a LineWriter that
-        // flushes on newline, so the common case of `println!("ERROR: ...")`
-        // from dependencies is already flushed inline. This flush is
-        // defense-in-depth for writes without a trailing newline (e.g. a
-        // future dependency using `print!`, or blitz changing its error
-        // sink), and keeps the Drop symmetric with `install()` which also
-        // flushes before manipulating fd 1.
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-        // Restore fd 1 to the real stdout so any final messages the process
-        // prints (e.g. panic output on failure paths) land in the right place.
-        unsafe {
-            libc::dup2(self.saved_fd, 1);
-            libc::close(self.saved_fd);
-        }
-    }
-}
+use stdout::StdoutIsolator;
 
 #[derive(Parser)]
 #[command(name = "fulgur", version, about = "HTML to PDF converter")]
@@ -268,6 +185,26 @@ enum Commands {
         #[arg(long = "data", short = 'd')]
         data: Option<PathBuf>,
 
+        /// Layout engine (raikiri requires a build with the raikiri feature)
+        #[arg(long, value_enum, default_value = "blitz")]
+        engine: EngineChoice,
+
+        /// Stream HTML or MiniJinja output and paint finalized pages (Raikiri only).
+        /// The complete PDF is written after rendering finishes.
+        #[arg(long, requires = "input", conflicts_with_all = ["stdin", "tagged", "pdf_ua"])]
+        stream: bool,
+
+        /// Write what was rendered to a JSON file: pages, positions of elements
+        /// with an id, headings, links and warnings (Raikiri only).
+        #[arg(long, value_name = "FILE", conflicts_with = "stream")]
+        info: Option<PathBuf>,
+
+        /// Attach the same JSON to the PDF (Raikiri only). Anyone who gets the
+        /// PDF can read it, and it can hold file paths:
+        /// `fulgur info --remove` takes it out again.
+        #[arg(long, conflicts_with = "stream")]
+        embed_info: bool,
+
         /// Generate PDF bookmarks (outline) from h1-h6 headings.
         #[arg(long)]
         bookmarks: bool,
@@ -289,6 +226,21 @@ enum Commands {
         /// Output JSON file (default: stdout)
         #[arg(short, long)]
         output: Option<PathBuf>,
+    },
+    /// Show the render information attached to a PDF by `render --embed-info`
+    Info {
+        /// Input PDF file
+        #[arg()]
+        input: PathBuf,
+
+        /// Output JSON file (default: stdout)
+        #[arg(short, long, conflicts_with = "remove")]
+        output: Option<PathBuf>,
+
+        /// Write a copy of the PDF without the information to this file
+        /// instead (the input file itself is allowed)
+        #[arg(long, value_name = "FILE")]
+        remove: Option<PathBuf>,
     },
     /// Template utilities (powered by MiniJinja)
     Template {
@@ -320,6 +272,33 @@ enum TemplateCommands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+}
+
+/// Print or write the render information attached to `input`, or write the
+/// PDF without it to `remove`.
+fn show_info(input: &Path, output: Option<&Path>, remove: Option<&Path>) -> fulgur::Result<()> {
+    let pdf = std::fs::read(input)?;
+    if let Some(path) = remove {
+        let clean = info::remove_embedded(&pdf)?.ok_or_else(no_render_info)?;
+        std::fs::write(path, clean)?;
+        eprintln!("PDF written to {}", path.display());
+        return Ok(());
+    }
+    let json = info::read_embedded(&pdf)?
+        .ok_or_else(no_render_info)?
+        .to_json()?;
+    match output {
+        Some(path) => {
+            std::fs::write(path, json)?;
+            eprintln!("Render information written to {}", path.display());
+        }
+        None => println!("{json}"),
+    }
+    Ok(())
+}
+
+fn no_render_info() -> fulgur::Error {
+    fulgur::Error::Other("the PDF has no render information".into())
 }
 
 fn parse_page_size(s: &str) -> PageSize {
@@ -508,17 +487,58 @@ fn main() {
             css_files,
             images,
             data,
+            engine: engine_choice,
+            stream,
+            info: info_output,
+            embed_info,
             bookmarks,
             tagged,
             pdf_ua,
         } => {
+            // Validate the engine choice before reading input or rendering.
+            if engine_choice == EngineChoice::Raikiri && cfg!(not(feature = "raikiri")) {
+                eprintln!(
+                    "Error: --engine raikiri is not available in this build; install with `cargo install fulgur-cli --features raikiri`"
+                );
+                std::process::exit(1);
+            }
+            let backend = match engine_choice {
+                EngineChoice::Blitz => Backend::Blitz,
+                #[cfg(feature = "raikiri")]
+                EngineChoice::Raikiri => Backend::Raikiri,
+                #[cfg(not(feature = "raikiri"))]
+                EngineChoice::Raikiri => unreachable!("rejected above"),
+            };
+
+            if stream && engine_choice != EngineChoice::Raikiri {
+                eprintln!("Error: --stream requires --engine raikiri");
+                std::process::exit(1);
+            }
+
+            let want_info = info_output.is_some() || embed_info;
+            if want_info && engine_choice != EngineChoice::Raikiri {
+                eprintln!("Error: --info and --embed-info require --engine raikiri");
+                std::process::exit(1);
+            }
+
+            if info_output
+                .as_ref()
+                .is_some_and(|path| path.as_os_str() == "-" || *path == output)
+            {
+                eprintln!("Error: --info needs a file of its own");
+                std::process::exit(1);
+            }
+
             if stdin && data.as_ref().is_some_and(|p| p.as_os_str() == "-") {
                 eprintln!("Error: cannot use --stdin and --data - together (both read stdin)");
                 std::process::exit(1);
             }
 
-            // Compute base_path before consuming input
-            let base_path = if stdin {
+            // Only plain HTML streams resolve resources directly from the file path.
+            let stream_file = stream && data.is_none();
+            let base_path = if stream_file {
+                None
+            } else if stdin {
                 std::env::current_dir().ok()
             } else {
                 input.as_ref().and_then(|p| {
@@ -534,19 +554,24 @@ fn main() {
                 })
             };
 
-            let input_content = if stdin {
-                let mut buf = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-                    .expect("Failed to read stdin");
-                buf
-            } else if let Some(ref input) = input {
-                std::fs::read_to_string(input).unwrap_or_else(|e| {
-                    eprintln!("Error reading {}: {e}", input.display());
+            let source = match (stream_file, stdin, input.as_deref()) {
+                (true, _, Some(path)) => RenderInput::Stream(path),
+                (false, true, _) => {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                        .expect("Failed to read stdin");
+                    RenderInput::Html(buf)
+                }
+                (false, false, Some(path)) => {
+                    RenderInput::Html(std::fs::read_to_string(path).unwrap_or_else(|e| {
+                        eprintln!("Error reading {}: {e}", path.display());
+                        std::process::exit(1);
+                    }))
+                }
+                _ => {
+                    eprintln!("Error: provide an input HTML file or use --stdin");
                     std::process::exit(1);
-                })
-            } else {
-                eprintln!("Error: provide an input HTML file or use --stdin");
-                std::process::exit(1);
+                }
             };
 
             // Build assets if fonts, CSS, or images provided
@@ -629,33 +654,34 @@ fn main() {
                 builder = builder.assets(assets);
             }
 
-            // Template mode: add template and data to builder
-            if let Some(ref data_path) = data {
-                let json_str = if data_path.as_os_str() == "-" {
-                    let mut buf = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-                        .expect("Failed to read JSON from stdin");
-                    buf
-                } else {
-                    std::fs::read_to_string(data_path).unwrap_or_else(|e| {
-                        eprintln!("Error reading data file {}: {e}", data_path.display());
-                        std::process::exit(1);
-                    })
-                };
-                let json_data: serde_json::Value =
-                    serde_json::from_str(&json_str).unwrap_or_else(|e| {
-                        eprintln!("Error parsing JSON: {e}");
-                        std::process::exit(1);
-                    });
-                let template_name = input
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("template.html");
-                builder = builder
-                    .template(template_name, &input_content)
-                    .data(json_data);
-            }
+            let source = match (data, source) {
+                (Some(data_path), RenderInput::Html(html)) => {
+                    let json_str = if data_path.as_os_str() == "-" {
+                        let mut buf = String::new();
+                        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                            .expect("Failed to read JSON from stdin");
+                        buf
+                    } else {
+                        std::fs::read_to_string(&data_path).unwrap_or_else(|e| {
+                            eprintln!("Error reading data file {}: {e}", data_path.display());
+                            std::process::exit(1);
+                        })
+                    };
+                    let json_data: serde_json::Value = serde_json::from_str(&json_str)
+                        .unwrap_or_else(|e| {
+                            eprintln!("Error parsing JSON: {e}");
+                            std::process::exit(1);
+                        });
+                    let template_name = input
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("template.html");
+                    builder = builder.template(template_name, html).data(json_data);
+                    RenderInput::Template
+                }
+                (_, source) => source,
+            };
 
             let engine = builder.build();
 
@@ -691,15 +717,43 @@ fn main() {
                 iso
             };
 
-            let pdf = if data.is_some() {
-                engine.render_template()
-            } else {
-                engine.render(&input_content)
+            let options = InfoOptions::new().embed(embed_info);
+            let with_info = |output: RenderOutput| (output.pdf, Some(output.info));
+            let (pdf, info) = match source {
+                RenderInput::Template if want_info => engine
+                    .render_template_with_info(backend, options)
+                    .map(with_info),
+                RenderInput::Html(html) if want_info => engine
+                    .render_html_with_info(backend, &html, options)
+                    .map(with_info),
+                RenderInput::Stream(path) => engine
+                    .render_streaming_with(backend, path)
+                    .map(|pdf| (pdf, None)),
+                RenderInput::Template if stream => engine
+                    .render_template_streaming_with(backend)
+                    .map(|pdf| (pdf, None)),
+                RenderInput::Template => {
+                    engine.render_template_with(backend).map(|pdf| (pdf, None))
+                }
+                RenderInput::Html(html) => engine
+                    .render_html_with(backend, &html)
+                    .map(|pdf| (pdf, None)),
             }
             .unwrap_or_else(|e| {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             });
+
+            if let (Some(path), Some(info)) = (&info_output, &info) {
+                let written = info
+                    .to_json()
+                    .and_then(|json| Ok(std::fs::write(path, json)?));
+                written.unwrap_or_else(|e| {
+                    eprintln!("Error writing to {}: {e}", path.display());
+                    std::process::exit(1);
+                });
+                eprintln!("Render information written to {}", path.display());
+            }
 
             if to_stdout {
                 #[cfg(unix)]
@@ -750,6 +804,16 @@ fn main() {
                 eprintln!("Inspection JSON written to {}", output_path.display());
             } else {
                 println!("{json}");
+            }
+        }
+        Commands::Info {
+            input,
+            output,
+            remove,
+        } => {
+            if let Err(e) = show_info(&input, output.as_deref(), remove.as_deref()) {
+                eprintln!("Error: {}: {e}", input.display());
+                std::process::exit(1);
             }
         }
         Commands::Template { command } => match command {

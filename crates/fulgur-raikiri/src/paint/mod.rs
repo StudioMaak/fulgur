@@ -25,10 +25,13 @@ mod text_clip;
 mod tiling;
 mod transform;
 
+use crate::info;
 use crate::orientation::Rotations;
+use crate::page_total::{self, PageTotal};
 use crate::tagging::{Tags, Target};
 pub(crate) use canvas::RootSpace;
 use clip::{ClipMap, ClipStack};
+use fulgur_core::info::{LinkInfo, RenderInfo, Warning};
 use fulgur_core::units::PX_TO_PT;
 use fulgur_core::{Error, Result};
 use krilla::annotation::Annotation;
@@ -51,17 +54,48 @@ use raikiri_html::{
 };
 use shape::{Edges, RoundedRect, Slice};
 use std::collections::HashMap;
+use std::rc::Rc;
 use surface::Surface;
 
-/// Draw every page of `document` and return the PDF bytes, with the pages
-/// to rotate for display.
+/// What to write besides the pages of a document.
+#[derive(Default)]
+pub(crate) struct PaintOptions {
+    pub(crate) settings: krilla::SerializeSettings,
+    pub(crate) outline: Option<krilla::outline::Outline>,
+    /// The number of pages, to draw where the document asks for it.
+    pub(crate) page_total: PageTotal,
+    /// The problems found before drawing that `info` does not have yet.
+    pub(crate) warnings: Vec<Warning>,
+    /// The information to complete with what drawing finds out.
+    pub(crate) info: Option<RenderInfo>,
+    /// Attach the information to the PDF.
+    pub(crate) embed_info: bool,
+}
+
+/// A drawn document.
+pub(crate) struct Painted {
+    pub(crate) pdf: Vec<u8>,
+    /// The pages to rotate for display.
+    pub(crate) rotations: Rotations,
+    pub(crate) info: Option<RenderInfo>,
+}
+
+/// Draw every page of `document`.
 pub(crate) fn paint_document(
     document: &DocumentLayout,
     resources: &raikiri_html::RenderResources<'_>,
     config: &fulgur_core::Config,
-    outline: Option<krilla::outline::Outline>,
     document_url: &url::Url,
-) -> Result<(Vec<u8>, Rotations)> {
+    options: PaintOptions,
+) -> Result<Painted> {
+    let PaintOptions {
+        settings,
+        outline,
+        page_total,
+        mut warnings,
+        mut info,
+        embed_info,
+    } = options;
     let first_page = document.page(0);
     let lang = document_lang(config, first_page.as_ref());
     if config.pdf_ua && lang.is_none() {
@@ -73,7 +107,13 @@ pub(crate) fn paint_document(
     // Relative `url()` values resolve against the base Raikiri preloaded them
     // with: the document's `<base href>`, else its own URL.
     let base = document.base_url().unwrap_or(document_url);
-    let mut painter = Painter::new(resources, config, base.clone(), tags);
+    let mut painter = Painter::new(resources, settings, base.clone(), tags);
+    let page_total = Rc::new(page_total);
+    painter.fonts.page_total = Some(Rc::clone(&page_total));
+    if info.is_some() {
+        painter.links = Some(Vec::new());
+        painter.fonts.missing = Some(Default::default());
+    }
     painter.set_metadata(crate::metadata::build(
         config,
         first_page.as_ref().and_then(html_title),
@@ -100,7 +140,30 @@ pub(crate) fn paint_document(
         painter.page(&page, &margin_boxes(&page), &targets)?;
     }
     let rotations = painter.take_rotations();
-    Ok((painter.finish(lang)?, rotations))
+    warnings.extend(page_total.warnings(std::mem::take(&mut painter.fonts.total_drawn)));
+    for warning in &warnings {
+        log::warn!("{}", warning.message);
+    }
+    if let Some(info) = &mut info {
+        info.warnings.append(&mut warnings);
+        info.links = painter.links.take().unwrap_or_default();
+        let missing = painter.fonts.missing.take().unwrap_or_default();
+        info.warnings
+            .extend(crate::info::missing_characters(missing));
+        info.warnings
+            .extend(crate::info::missing_targets(&info.links));
+        if embed_info {
+            let attachment = crate::info::attachment(info)?;
+            painter.pdf.embed_file(attachment).ok_or_else(|| {
+                Error::PdfGeneration("attaching the render information failed".into())
+            })?;
+        }
+    }
+    Ok(Painted {
+        pdf: painter.finish(lang)?,
+        rotations,
+        info,
+    })
 }
 
 /// The margin boxes of `page`.
@@ -197,6 +260,8 @@ pub(crate) struct Painter<'a> {
     raster: raster::RasterCache<'a>,
     tags: Tags,
     rotations: Rotations,
+    /// The links drawn so far, when they are asked for.
+    links: Option<Vec<LinkInfo>>,
 }
 
 impl<'a> Painter<'a> {
@@ -204,33 +269,29 @@ impl<'a> Painter<'a> {
     /// resolve against `base`.
     pub(crate) fn new(
         resources: &'a raikiri_html::RenderResources<'_>,
-        config: &fulgur_core::Config,
+        settings: krilla::SerializeSettings,
         base: url::Url,
         tags: Tags,
     ) -> Self {
-        let pdf = if tags.enabled() {
-            let configuration = if config.pdf_ua {
-                krilla::configure::Configuration::new_with_validator(
-                    krilla::configure::Validator::UA1,
-                )
-            } else {
-                krilla::configure::Configuration::new()
-            };
-            krilla::Document::new_with(krilla::SerializeSettings {
-                enable_tagging: true,
-                configuration,
-                ..Default::default()
-            })
-        } else {
-            krilla::Document::new()
+        let pdf = krilla::Document::new_with(settings);
+        let fonts = FontCache {
+            bundled_only: resources
+                .font_collection_ref()
+                .is_some_and(|fonts| fonts.is_bundled_only()),
+            ..Default::default()
         };
+        let mut svg = svg::SvgCache::default();
+        let mut raster = raster::RasterCache::new(resources.image_pixel_source_ref(), base);
+        svg.assets.fonts = fonts.instances.clone();
+        raster.scene_assets.fonts = fonts.instances.clone();
         Self {
             pdf,
-            fonts: FontCache::default(),
-            svg: svg::SvgCache::default(),
-            raster: raster::RasterCache::new(resources.image_pixel_source_ref(), base),
+            fonts,
+            svg,
+            raster,
             tags,
             rotations: Rotations::default(),
+            links: None,
         }
     }
 
@@ -258,6 +319,54 @@ impl<'a> Painter<'a> {
         margin_boxes: &[MarginBox],
         targets: &LinkTargets<'_>,
     ) -> Result<Vec<PageLink>> {
+        self.fonts.page = page.index() + 1;
+        let total = self.fonts.page_total.clone();
+        let runs = self.fonts.text_runs(page, total.as_deref(), Some);
+        self.page_with_runs(page, margin_boxes, targets, &runs)
+    }
+
+    // The caller has excluded all box painting, links, decorations and transforms.
+    // A sampled node can represent many rows, so preserve the caller's text order.
+    pub(crate) fn plain_table_page(
+        &mut self,
+        page: &Page<'_>,
+        runs: &[PositionedGlyphRun<'_>],
+    ) -> Result<()> {
+        self.rotations.add(page);
+        let mut pdf_page = start_page(&mut self.pdf, page.geometry().page_box)?;
+        draw_page(Surface::new(pdf_page.surface()), |surface| {
+            // The template reuses line IDs across rows. Only adjacent
+            // slices of the same cell baseline can belong together.
+            let mut slices = Vec::new();
+            for line in runs.chunk_by(|a, b| {
+                a.line == b.line && a.source == b.source && a.origin.1 == b.origin.1
+            }) {
+                if line.len() > 1 && !self.tags.enabled() {
+                    slices.clear();
+                    slices.extend(line);
+                    if can_join_line(&slices) {
+                        let (text, glyphs) = joined_line(&slices);
+                        draw_glyphs(surface, &line[0], &mut self.fonts, &text, &glyphs);
+                        continue;
+                    }
+                }
+                for run in line {
+                    if paints_glyphs(run) {
+                        paint_glyph_run(surface, run, &mut self.fonts);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn page_with_runs<'p>(
+        &mut self,
+        page: &Page<'p>,
+        margin_boxes: &[MarginBox],
+        targets: &LinkTargets<'_>,
+        runs: &[PositionedGlyphRun<'p>],
+    ) -> Result<Vec<PageLink>> {
         let Self {
             pdf,
             fonts,
@@ -265,8 +374,19 @@ impl<'a> Painter<'a> {
             raster,
             tags,
             rotations,
+            links,
         } = self;
         rotations.add(page);
+        fonts.page = page.index() + 1;
+        let mut record = |link: &PageLink| {
+            if let Some(links) = links {
+                let target = match (&link.href, targets.anchors) {
+                    (navigation::Href::Internal(name), Some(anchors)) => anchors.point(name),
+                    _ => None,
+                };
+                links.push(info::link(link, page.index(), target.map(|(page, _)| page)));
+            }
+        };
         let mut pdf_page = start_page(pdf, page.geometry().page_box)?;
 
         tags.begin_page(page);
@@ -286,8 +406,16 @@ impl<'a> Painter<'a> {
                     canvas::paint_page(surface, tags, raster, page, root.as_ref(), space)?;
             }
             // The margin boxes are drawn before the page body.
-            let running =
-                margin::paint(surface, Some(page), margin_boxes, fonts, svg, raster, tags)?;
+            let page_box = page.geometry().page_box;
+            let running = margin::paint(
+                surface,
+                (Some(page), page_box),
+                margin_boxes,
+                fonts,
+                svg,
+                raster,
+                tags,
+            )?;
             if let Some(alpha) = group {
                 surface.push_opacity(alpha);
                 canvas_owner =
@@ -301,7 +429,17 @@ impl<'a> Painter<'a> {
             };
             if let Some(matrix) = matrix {
                 transform::with(surface, matrix, |surface| {
-                    paint_body(surface, page, space, fonts, svg, raster, tags, canvas_owner)
+                    paint_body(
+                        surface,
+                        page,
+                        space,
+                        fonts,
+                        svg,
+                        raster,
+                        tags,
+                        canvas_owner,
+                        runs,
+                    )
                 })?;
             }
             if group.is_some() {
@@ -311,6 +449,7 @@ impl<'a> Painter<'a> {
         })?;
         let mut pending = Vec::new();
         for link in navigation::links(page, navigation::Placement::PAGE, space, targets) {
+            record(&link);
             match link.annotation(targets.anchors) {
                 Some(annotation) => tags.annotate(&mut pdf_page, page, link.owner, annotation),
                 None if link.is_pending(targets.anchors) => pending.push(link),
@@ -326,6 +465,7 @@ impl<'a> Painter<'a> {
             };
             let running_page = running.layout.page();
             for link in navigation::links(&running_page, placement, RootSpace::Plain, targets) {
+                record(&link);
                 match link.annotation(targets.anchors) {
                     Some(annotation) => {
                         tags.annotate_artifact(&mut pdf_page, &running_page, link.owner, annotation)
@@ -356,7 +496,7 @@ impl<'a> Painter<'a> {
         draw_page(Surface::new(pdf_page.surface()), |surface| {
             margin::paint(
                 surface,
-                None,
+                (None, page_box),
                 margin_boxes,
                 &mut self.fonts,
                 &mut self.svg,
@@ -376,6 +516,11 @@ impl<'a> Painter<'a> {
     /// Finish the PDF, with the structure tree in `lang` when tagged, and
     /// return its bytes.
     pub(crate) fn finish(mut self, lang: Option<String>) -> Result<Vec<u8>> {
+        if self.fonts.missing_face {
+            return Err(Error::Asset(
+                "text requires a usable font when system fonts are disabled; bundle a matching font".into(),
+            ));
+        }
         if let Some(tree) = self.tags.finish(lang) {
             self.pdf.set_tag_tree(tree);
         }
@@ -412,6 +557,15 @@ fn start_page(pdf: &mut krilla::Document, page_box: PaintRect) -> Result<krilla:
     Ok(pdf.start_page_with(settings))
 }
 
+pub(crate) fn plain_table_style(style: &ComputedValues) -> bool {
+    let edges = border::widths(style);
+    style.background_color.a == 0
+        && !style.has_background_image()
+        && [edges.top, edges.right, edges.bottom, edges.left]
+            .into_iter()
+            .all(|edge| edge == 0.)
+}
+
 /// Draw the boxes, text and replaced content of `page`, without its margin
 /// boxes. A running element laid out for a margin box is drawn the same way.
 /// `space` is the root element's transform, which the caller has already
@@ -427,26 +581,36 @@ fn paint_body(
     raster: &mut raster::RasterCache<'_>,
     tags: &mut Tags,
     canvas_owner: Option<NodeId>,
+    runs: &[PositionedGlyphRun<'_>],
 ) -> Result<()> {
-    let runs = page.text_runs();
-    let events = page.paint_order_for_text_runs(&runs);
+    let events = page.paint_order_for_text_runs(runs);
     let events = inside_root_transform(&events, space);
-    let paint = if in_order(page, events, &runs) {
-        paint_ordered
+    if let Some(text) = order::plan(events, runs, |run| page.text_run_opacity_group(run)) {
+        paint_ordered(
+            surface,
+            page,
+            events,
+            runs,
+            text,
+            fonts,
+            svg,
+            raster,
+            tags,
+            canvas_owner,
+        )
     } else {
-        paint_legacy
-    };
-    paint(
-        surface,
-        page,
-        events,
-        &runs,
-        fonts,
-        svg,
-        raster,
-        tags,
-        canvas_owner,
-    )
+        paint_legacy(
+            surface,
+            page,
+            events,
+            runs,
+            fonts,
+            svg,
+            raster,
+            tags,
+            canvas_owner,
+        )
+    }
 }
 
 /// `events` without the transform that encloses all of them, when it is the
@@ -500,13 +664,9 @@ fn inside_root_transform<'e, 'a>(
 #[cfg(test)]
 pub(crate) fn supports_order(page: &Page<'_>) -> bool {
     let runs = page.text_runs();
-    in_order(page, &page.paint_order_for_text_runs(&runs), &runs)
-}
-
-/// Whether `events`, the paint order of `page` for `runs`, draws every run
-/// exactly once, so that the page can be painted in that order.
-fn in_order(page: &Page<'_>, events: &[PaintEvent<'_>], runs: &[PositionedGlyphRun<'_>]) -> bool {
-    order::supported(events, runs, |run| page.text_run_opacity_group(run))
+    order::supported(&page.paint_order_for_text_runs(&runs), &runs, |run| {
+        page.text_run_opacity_group(run)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -622,6 +782,7 @@ fn paint_ordered(
     page: &Page<'_>,
     events: &[PaintEvent<'_>],
     runs: &[PositionedGlyphRun<'_>],
+    text: order::TextPlan<'_, '_>,
     fonts: &mut FontCache,
     svg: &mut svg::SvgCache,
     raster: &mut raster::RasterCache<'_>,
@@ -634,41 +795,16 @@ fn paint_ordered(
     let clips = ClipMap::default();
     let mut active = ClipStack::default();
     let dom = page.dom();
-    let mut by_node: HashMap<_, Vec<_>> = HashMap::new();
-    // A line's runs are split by the inline opacity group drawing them.
-    let mut by_line: HashMap<_, Vec<_>> = HashMap::new();
-    for run in runs {
-        by_line
-            .entry((run.line, page.text_run_opacity_group(run)))
-            .or_default()
-            .push(run);
-        if let RunSource::Text(node) = run.source {
-            by_node.entry(node).or_default().push(run);
-        }
-    }
     let mut batch = Vec::new();
     let mut event_clips = Vec::new();
     // The enclosing transforms composed, outermost first; the last one is
     // the space the current events are drawn in.
     let mut spaces = vec![PaintTransform::IDENTITY];
-    for event in events {
+    let mut text = text.into_iter().peekable();
+    for (index, event) in events.iter().enumerate() {
         let space = *spaces.last().unwrap_or(&PaintTransform::IDENTITY);
-        if let PaintEvent::Text(fragment) = event {
-            batch.extend(by_node.get(&fragment.node()).into_iter().flatten().copied());
-            continue;
-        }
-        if let PaintEvent::TextLine(line) = event {
-            batch.extend(by_line.get(&(*line, None)).into_iter().flatten().copied());
-            continue;
-        }
-        if let PaintEvent::GroupTextLine(line, owner) = event {
-            batch.extend(
-                by_line
-                    .get(&(*line, Some(*owner)))
-                    .into_iter()
-                    .flatten()
-                    .copied(),
-            );
+        if let Some((_, assigned)) = text.next_if(|(step, _)| *step == index) {
+            batch.extend(assigned);
             continue;
         }
         // Clip, opacity, transform, box and stacking steps delimit a text
@@ -814,11 +950,9 @@ fn paint_ordered(
                 }
                 event_clips.push(path.is_some());
             }
-            PaintEvent::PopClip => {
-                if event_clips.pop() == Some(true) {
-                    active.clear(surface);
-                    surface.pop();
-                }
+            PaintEvent::PopClip if event_clips.pop() == Some(true) => {
+                active.clear(surface);
+                surface.pop();
             }
             PaintEvent::PushOpacity(alpha) => {
                 // Clips and opacity groups share the surface stack. Close clips
@@ -844,7 +978,7 @@ fn paint_ordered(
                 spaces.pop();
             }
             // Clips are applied lazily before each content draw.
-            // Other events have already been rejected by `order::supported`.
+            // Other events have already been rejected by `order::plan`.
             _ => {}
         }
     }
@@ -919,16 +1053,37 @@ fn paint_text_batch(
 ) {
     let mut indices = HashMap::new();
     let mut lines: Vec<Vec<&PositionedGlyphRun<'_>>> = Vec::new();
-    for &run in runs {
-        let index = *indices.entry(run.line).or_insert_with(|| {
-            lines.push(Vec::new());
+    // Consecutive script slices of the same line need only one lookup.
+    // Keep the index for lines interrupted by other text events.
+    for group in runs.chunk_by(|a, b| a.line == b.line) {
+        let index = *indices.entry(group[0].line).or_insert_with(|| {
+            lines.push(Vec::with_capacity(group.len()));
             lines.len() - 1
         });
-        lines[index].push(run);
+        lines[index].extend_from_slice(group);
     }
     // Reunite color and font slices of each line before painting its three
     // phases, without reordering independent lines that overlap on the page.
     for runs in lines {
+        if !tags.enabled() && can_join_line(&runs) {
+            let first = runs[0];
+            let chain = run_clip_chain(page, clips, first);
+            if runs[1..]
+                .iter()
+                .all(|run| run_clip_chain(page, clips, run) == chain)
+            {
+                active.apply(surface, clips, &chain);
+                transform::with(
+                    surface,
+                    transform::relative(space, first.transform),
+                    |surface| {
+                        let (text, glyphs) = joined_line(&runs);
+                        draw_glyphs(surface, first, fonts, &text, &glyphs);
+                    },
+                );
+                continue;
+            }
+        }
         // The shadows are below the line's decorations and glyphs. Each
         // shadow layer is painted across the whole line before the next
         // one, so a run's first shadow is not covered by the later shadows
@@ -972,7 +1127,12 @@ fn paint_text_batch(
                 } else if paints_glyphs(run) || (tags.enabled() && has_glyphs(run)) {
                     // Transparent text is still content: tagged output
                     // draws it at zero opacity so that it stays readable.
-                    tags.mark(surface, page, Target::Run(run), |surface| {
+                    let target = if run.owns_text {
+                        Target::Run(run)
+                    } else {
+                        Target::Artifact(ArtifactType::Other)
+                    };
+                    tags.mark(surface, page, target, |surface| {
                         transform::with(surface, moved, |surface| {
                             paint_glyph_run(surface, run, fonts)
                         })
@@ -997,13 +1157,37 @@ fn run_clip_chain(
     } else {
         element
     };
-    let area = PaintRect::new(
-        run.origin.0,
-        run.origin.1 - run.ascent,
-        run.advance,
-        run.ascent + run.descent,
-    );
-    clips.chain(page, clip_owner, area)
+    clips.chain(page, clip_owner, run_area(run))
+}
+
+/// The box a run's glyphs take up, around its baseline.
+///
+/// Upright glyphs in a vertical run advance down the page from its origin
+/// on the central baseline, which runs through the middle of the glyphs.
+/// Sideways glyphs sit on their alphabetic baseline instead, as in
+/// horizontal text, turned by the run's glyph transform about its origin.
+fn run_area(run: &PositionedGlyphRun<'_>) -> PaintRect {
+    let extent = run.ascent + run.descent;
+    let horizontal = PaintRect::new(run.origin.0, run.origin.1 - run.ascent, run.advance, extent);
+    if !run.vertical {
+        return horizontal;
+    }
+    match run.glyph_transform {
+        Some(turn) => {
+            let placement =
+                PaintTransform::new(turn.a, turn.b, turn.c, turn.d, run.origin.0, run.origin.1);
+            transform::bounds(
+                placement,
+                PaintRect::new(0.0, -run.ascent, run.advance, extent),
+            )
+        }
+        None => PaintRect::new(
+            run.origin.0 - extent / 2.0,
+            run.origin.1,
+            extent,
+            run.advance,
+        ),
+    }
 }
 
 /// Paint the shadow at `layer` of each run of one line. Neighboring runs
@@ -1324,15 +1508,17 @@ fn padding(style: &ComputedValues, rect: PaintRect, content: Option<PaintRect>) 
         bottom: rect.y + rect.height - borders.bottom - (content.y + content.height),
         left: content.x - rect.x - borders.left,
     });
-    let px = |value: ComputedLengthPercentageOrCalc, used: Option<f32>| match value {
-        ComputedLengthPercentageOrCalc::Px(px) => px.max(0.0),
+    let px = |value: &raikiri_style::ComputedPadding, used: Option<f32>| match value {
+        raikiri_style::ComputedPadding::Linear(ComputedLengthPercentageOrCalc::Px(px)) => {
+            px.max(0.0)
+        }
         _ => used.unwrap_or_else(|| value.resolve(0.0)).max(0.0),
     };
     Edges {
-        top: px(style.padding.top, used.map(|edges| edges.top)),
-        right: px(style.padding.right, used.map(|edges| edges.right)),
-        bottom: px(style.padding.bottom, used.map(|edges| edges.bottom)),
-        left: px(style.padding.left, used.map(|edges| edges.left)),
+        top: px(&style.padding.top, used.map(|edges| edges.top)),
+        right: px(&style.padding.right, used.map(|edges| edges.right)),
+        bottom: px(&style.padding.bottom, used.map(|edges| edges.bottom)),
+        left: px(&style.padding.left, used.map(|edges| edges.left)),
     }
 }
 
@@ -1348,17 +1534,57 @@ pub(crate) fn fill(color: CssColor) -> Fill {
 /// parses the font, so each face is created once per document and every run
 /// that uses it shares the same PDF font object.
 ///
-/// It also holds the raster budget of the document's blurred text shadows.
+/// It also holds what else drawing text needs across pages: the raster budget
+/// of the document's blurred text shadows, the number of pages, and the
+/// characters without a glyph.
 #[derive(Default)]
 struct FontCache {
+    bundled_only: bool,
+    missing_face: bool,
+    instances: PdfFonts,
     fonts: HashMap<FontKey, Option<krilla::text::Font>>,
     shadows: shadow::Budget,
+    page_total: Option<Rc<PageTotal>>,
+    total_drawn: page_total::Drawn,
+    /// The number of the page being drawn.
+    page: u32,
+    /// The characters without a glyph so far, when they are asked for.
+    missing: Option<info::MissingCharacters>,
 }
 
 /// A face plus its variation coordinates (axis tag, value bits).
 type FontKey = (FontId, Vec<([u8; 4], u32)>);
 
 impl FontCache {
+    /// Record the characters of `text` whose glyph is `.notdef`.
+    fn record_missing(&mut self, text: &str, glyphs: &[krilla::text::KrillaGlyph]) {
+        let Some(missing) = &mut self.missing else {
+            return;
+        };
+        for glyph in glyphs.iter().filter(|glyph| glyph.glyph_id.to_u32() == 0) {
+            let characters = text.get(glyph.text_range.clone()).unwrap_or_default();
+            for character in characters.chars() {
+                if !character.is_whitespace() && !character.is_control() {
+                    missing.entry(character).or_default().insert(self.page);
+                }
+            }
+        }
+    }
+
+    /// The text of `page` with the number of pages of `total`, which outlives
+    /// it. `source` maps a node of the page to the document's.
+    fn text_runs<'a>(
+        &mut self,
+        page: &Page<'a>,
+        total: Option<&'a PageTotal>,
+        source: impl Fn(NodeId) -> Option<NodeId>,
+    ) -> Vec<PositionedGlyphRun<'a>> {
+        match total {
+            Some(total) => total.text_runs(page, source, self.page, &mut self.total_drawn),
+            None => page.text_runs(),
+        }
+    }
+
     fn font(&mut self, run: &PositionedGlyphRun<'_>) -> Option<krilla::text::Font> {
         let variations: Vec<([u8; 4], u32)> = run
             .variations
@@ -1368,16 +1594,58 @@ impl FontCache {
         self.fonts
             .entry((run.font.id, variations))
             .or_insert_with(|| {
-                let data: krilla::Data = run.font.data.to_arc().into();
-                let coords: Vec<(krilla::text::Tag, f32)> = run
-                    .variations
-                    .iter()
-                    .map(|variation| (krilla::text::Tag::new(&variation.tag.0), variation.value))
-                    .collect();
-                // An instance with no coordinates is the font's default.
-                krilla::text::Font::new_variable(data, run.font.index, &coords)
+                self.instances.resolve(
+                    run.font.data.to_arc(),
+                    run.font.index,
+                    run.variations.iter().map(|v| (v.tag.0, v.value)),
+                )
             })
             .clone()
+    }
+}
+
+type FontStorage = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+type InstanceKey = (usize, u32, Vec<([u8; 4], u32)>);
+type Instances = HashMap<InstanceKey, (FontStorage, Option<krilla::text::Font>)>;
+
+/// One instance per PDF across HTML and both SVG painters. The HTML
+/// run cache above avoids locking for repeated uses of a registered face.
+#[derive(Clone, Default)]
+struct PdfFonts(std::sync::Arc<std::sync::Mutex<Instances>>);
+
+impl PdfFonts {
+    fn resolve(
+        &self,
+        bytes: FontStorage,
+        index: u32,
+        coords: impl Iterator<Item = ([u8; 4], f32)>,
+    ) -> Option<krilla::text::Font> {
+        let key = (
+            std::sync::Arc::as_ptr(&bytes).cast::<()>() as usize,
+            index,
+            coords.map(|(tag, v)| (tag, v.to_bits())).collect(),
+        );
+        // Retain the owner even for a failed parse so this address cannot be recycled.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with_key(|key| {
+                let coords: Vec<_> = key
+                    .2
+                    .iter()
+                    .map(|(tag, v)| (krilla::text::Tag::new(tag), f32::from_bits(*v)))
+                    .collect();
+                let font = krilla::text::Font::new_variable(bytes.clone().into(), index, &coords);
+                (bytes, font)
+            })
+            .1
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
     }
 }
 
@@ -1391,6 +1659,82 @@ fn has_glyphs(run: &PositionedGlyphRun<'_>) -> bool {
     !run.glyphs.is_empty() && run.font_size > 0.0
 }
 
+// Shaping can split a single text node at script boundaries. Only combine
+// ordinary, opaque text whose visual order preserves the source byte ranges.
+fn can_join_line(runs: &[&PositionedGlyphRun<'_>]) -> bool {
+    if runs.len() < 2 {
+        return false;
+    }
+    let first = runs[0];
+    matches!(first.source, RunSource::Text(_))
+        && first.color.a == 255
+        && runs.iter().all(|run| {
+            run.owns_text
+                && !run.vertical
+                && run.glyph_transform.is_none()
+                && run.shadows.is_empty()
+                && run.decorations.is_empty()
+                && run.source == first.source
+                && run.font.id == first.font.id
+                && run.font_size == first.font_size
+                && run.variations == first.variations
+                && run.synthesis == first.synthesis
+                && run.normalized_coords == first.normalized_coords
+                && run.origin.1 == first.origin.1
+                && run.color == first.color
+                && run.transform == first.transform
+                && has_glyphs(run)
+                && run.glyphs.iter().all(|g| g.id != 0)
+                && run
+                    .glyphs
+                    .windows(2)
+                    .all(|pair| pair[0].text_range.start <= pair[1].text_range.start)
+        })
+        && runs.windows(2).all(|pair| {
+            pair[0].text_offset + pair[0].text.len() == pair[1].text_offset
+                && pair[0].origin.0 <= pair[1].origin.0
+        })
+}
+
+fn joined_line(runs: &[&PositionedGlyphRun<'_>]) -> (String, Vec<krilla::text::KrillaGlyph>) {
+    let mut text = String::with_capacity(runs.iter().map(|r| r.text.len()).sum());
+    let mut glyphs: Vec<krilla::text::KrillaGlyph> =
+        Vec::with_capacity(runs.iter().map(|r| r.glyphs.len()).sum());
+    let mut pen = runs[0].origin.0;
+    for run in runs {
+        // Each slice starts at an absolute position. Preserve gaps and
+        // rounding offsets instead of assuming the advances sum exactly.
+        if let Some(last) = glyphs.last_mut() {
+            last.x_advance += (run.origin.0 - pen) / run.font_size;
+        }
+        pen = run.origin.0;
+        for glyph in &run.glyphs {
+            pen += glyph.advance;
+        }
+        glyphs.extend(pdf_glyphs(run, text.len()));
+        text.push_str(run.text);
+    }
+    (text, glyphs)
+}
+
+fn pdf_glyphs<'a>(
+    run: &'a PositionedGlyphRun<'_>,
+    base: usize,
+) -> impl Iterator<Item = krilla::text::KrillaGlyph> + 'a {
+    let size = run.font_size;
+    run.glyphs
+        .iter()
+        .map(move |glyph| krilla::text::KrillaGlyph {
+            glyph_id: krilla::text::GlyphId::new(glyph.id),
+            text_range: base + glyph.text_range.start..base + glyph.text_range.end,
+            x_advance: glyph.advance / size,
+            x_offset: glyph.x_offset / size,
+            y_offset: -glyph.y_offset / size,
+            y_advance: 0.0,
+            location: None,
+        })
+}
+
 /// Draw one positioned glyph run.
 ///
 /// Raikiri reports glyph advances and offsets in px with y growing downward;
@@ -1400,30 +1744,96 @@ fn paint_glyph_run(surface: &mut Surface<'_>, run: &PositionedGlyphRun<'_>, font
     if !has_glyphs(run) {
         return;
     }
-    // A face Krilla cannot parse is skipped rather than failing the page.
-    let Some(font) = fonts.font(run) else { return };
+    if run.vertical {
+        let Some((placement, glyphs)) = vertical_pdf_glyphs(run) else {
+            return;
+        };
+        transform::with(surface, Some(placement), |surface| {
+            draw_glyphs_at(surface, run, fonts, (0.0, 0.0), run.text, &glyphs);
+        });
+        return;
+    }
+    let glyphs: Vec<_> = pdf_glyphs(run, 0).collect();
+    draw_glyphs(surface, run, fonts, run.text, &glyphs);
+}
+
+/// The glyphs of a vertical run, and the transform that places them.
+///
+/// The pen of a vertical run moves down the page and each glyph's outline
+/// is drawn from its own origin, turned by the run's glyph transform when
+/// it is set sideways. Krilla only advances along the text's x axis, so
+/// every glyph is placed by its offset from the first pen position instead,
+/// in the coordinates of that transform: the outline origin of glyph `i`
+/// on the page is `origin + G(x_offset[i], y_offset[i])` in those
+/// coordinates, where `G` is the glyph transform. Returns `None` when the
+/// glyph transform is singular, as nothing would be visible.
+fn vertical_pdf_glyphs(
+    run: &PositionedGlyphRun<'_>,
+) -> Option<(PaintTransform, Vec<krilla::text::KrillaGlyph>)> {
+    let turn = run.glyph_transform.unwrap_or(PaintTransform::IDENTITY);
+    let inverse = transform::inverse(PaintTransform::new(
+        turn.a, turn.b, turn.c, turn.d, 0.0, 0.0,
+    ))?;
     let size = run.font_size;
-    let glyphs: Vec<krilla::text::KrillaGlyph> = run
+    let mut pen = 0.0;
+    let glyphs = run
         .glyphs
         .iter()
-        .map(|glyph| krilla::text::KrillaGlyph {
-            glyph_id: krilla::text::GlyphId::new(glyph.id),
-            text_range: glyph.text_range.clone(),
-            x_advance: glyph.advance / size,
-            x_offset: glyph.x_offset / size,
-            y_offset: -glyph.y_offset / size,
-            y_advance: 0.0,
-            location: None,
+        .map(|glyph| {
+            let (x, y) = inverse.apply((glyph.x_offset, pen + glyph.y_offset));
+            pen += glyph.advance;
+            krilla::text::KrillaGlyph {
+                glyph_id: krilla::text::GlyphId::new(glyph.id),
+                text_range: glyph.text_range.clone(),
+                x_advance: 0.0,
+                x_offset: x / size,
+                y_offset: -y / size,
+                y_advance: 0.0,
+                location: None,
+            }
         })
         .collect();
+    let placement = PaintTransform::new(turn.a, turn.b, turn.c, turn.d, run.origin.0, run.origin.1);
+    Some((placement, glyphs))
+}
+
+fn draw_glyphs(
+    surface: &mut Surface<'_>,
+    run: &PositionedGlyphRun<'_>,
+    fonts: &mut FontCache,
+    text: &str,
+    glyphs: &[krilla::text::KrillaGlyph],
+) {
+    draw_glyphs_at(surface, run, fonts, run.origin, text, glyphs);
+}
+
+fn draw_glyphs_at(
+    surface: &mut Surface<'_>,
+    run: &PositionedGlyphRun<'_>,
+    fonts: &mut FontCache,
+    start: (f32, f32),
+    text: &str,
+    glyphs: &[krilla::text::KrillaGlyph],
+) {
+    fonts.record_missing(text, glyphs);
+    // A fontless layout can still produce a run of missing glyphs.
+    // Report it after closing the PDF surfaces, including streamed pages.
+    let Some(font) = fonts.font(run) else {
+        if fonts.bundled_only && run.glyphs.iter().all(|glyph| glyph.id == 0) {
+            fonts.missing_face = true;
+        }
+        return;
+    };
     surface.set_fill(Some(fill(run.color)));
     surface.draw_glyphs(
-        krilla::geom::Point::from_xy(run.origin.0, run.origin.1),
-        &glyphs,
+        krilla::geom::Point::from_xy(start.0, start.1),
+        glyphs,
         font,
-        run.text,
-        size,
-        false,
+        text,
+        run.font_size,
+        // A split line paints on both pages. Only the owning page emits
+        // extractable glyphs, while the other paints their outlines.
+        !run.owns_text,
     );
 }
 

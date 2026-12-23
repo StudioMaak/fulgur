@@ -15,7 +15,7 @@ Built in Rust for server-side workloads where memory footprint and startup time 
 - **Low memory footprint** — Designed for server-side batch processing without blowing up your container's memory limits.
 - **Deterministic output** — Same input always produces the same PDF, byte for byte. Safe for CI/CD and automated pipelines.
 - **Template + JSON data** — Feed an HTML template and a JSON file to generate PDFs at scale. Built-in [MiniJinja](https://github.com/mitsuhiko/minijinja) engine.
-- **Offline by design** — No network access. All assets (fonts, images, CSS) are explicitly bundled.
+- **Offline by design** — No network access. Bundle assets explicitly or use local files with Raikiri.
 
 ## Features
 
@@ -58,6 +58,143 @@ From source:
 ```bash
 cargo install --path crates/fulgur-cli
 ```
+
+## Choosing a layout engine
+
+Blitz is the default. Starting with 0.45, the GitHub Release binaries and
+npm packages also include the experimental Raikiri engine.
+
+```bash
+npx @fulgur-rs/cli render input.html --engine raikiri -o output.pdf
+fulgur render input.html --engine raikiri -o output.pdf
+```
+
+For a Cargo installation, enable the feature explicitly with
+`cargo install fulgur-cli --features raikiri` or
+`cargo install --path crates/fulgur-cli --features raikiri` from this checkout.
+
+Omit `--engine` or pass `--engine blitz` to switch back. A build without
+the feature rejects `--engine raikiri` before reading input. Rendering
+errors never trigger a retry with another engine.
+
+With Raikiri, relative resources resolve against the HTML file's directory
+or the current directory for `--stdin`. Keep local assets under that directory.
+Use `--font` to supply fonts on minimal systems. For portable image references,
+use the same name in HTML and the bundle, for example
+`<img src="logo.png">` with `--image logo.png=logo.png`.
+
+For large HTML files such as fixed-layout tables, try incremental layout.
+
+```bash
+fulgur render rows.html --engine raikiri --stream -o rows.pdf
+fulgur render report.html --engine raikiri --stream --data rows.json -o report.pdf
+```
+
+Streaming paints pages as they become final. Plain HTML is read in chunks.
+With `--data`, MiniJinja writes expanded HTML directly to layout. The
+template source and JSON data still need to fit in memory.
+The complete PDF is still buffered in memory and written at the end, even
+with `-o -`. This mode requires a file and cannot be combined with `--stdin`,
+`--tagged` or `--pdf-ua`. Put styles in the document head. Streaming
+ignores body style elements and fixed elements introduced after the first
+page is delivered. See the [streaming limitations](crates/fulgur-raikiri/README.md).
+Omit `--stream` for the default whole-document layout.
+
+For Rust, enable the `raikiri` feature on `fulgur` and import `EngineExt`.
+Use `engine.render_streaming_with(Backend::Raikiri, path)` with a `&Path`
+to stream a file. For a template configured with `.template(...).data(...)`,
+use `engine.render_template_streaming_with(Backend::Raikiri)`. Relative
+assets resolve under the engine's base path. For in-memory HTML, use the following API.
+
+```rust
+use fulgur::{Backend, Engine, EngineExt};
+
+fn main() -> fulgur::Result<()> {
+    let engine = Engine::builder().build();
+    let html = "<p>Invoice</p>";
+    let pages = engine.page_layout_with(Backend::Raikiri, html)?;
+    println!("{} pages", pages.page_count());
+    let pdf = engine.render_html_with(Backend::Raikiri, html)?;
+    std::fs::write("invoice.pdf", pdf)?;
+    Ok(())
+}
+```
+
+Use `render_template_with` for registered templates and `render_batch_with`
+for multiple HTML documents. Batch results follow input order. The existing
+`Engine::render` and `Engine::layout` methods continue to use Blitz.
+
+To know what was rendered, use `render_html_with_info` or
+`render_template_with_info` (Raikiri only). They return the PDF and a
+`RenderInfo`:
+
+- the number of pages, with the size and margins of each page;
+- the page and position of every element with an `id`, except in running
+  headers and footers;
+- headings with their page, and links with their position and target page;
+- warnings, such as characters no font has, images that did not load and links
+  to a place that does not exist.
+
+```rust
+use fulgur::{Backend, Engine, EngineExt, info::InfoOptions};
+
+let output = engine.render_html_with_info(Backend::Raikiri, html, InfoOptions::new())?;
+println!("{} pages", output.info.page_count);
+std::fs::write("invoice.json", output.info.to_json()?)?;
+```
+
+The CLI writes the same JSON with `--info invoice.json`. Positions are in PDF
+points from the top-left corner of the page.
+
+`InfoOptions::new().embed(true)` or `--embed-info` also attaches the JSON to the
+PDF, for a later step that only gets the file. Anyone who has the PDF can read
+it, and warnings can hold file paths, so take it out before you send the PDF on:
+
+```bash
+fulgur info invoice.pdf                       # print the JSON
+fulgur info invoice.pdf --remove invoice.pdf  # rewrite the PDF without it
+```
+
+In Rust these are `fulgur::info::read_embedded` and `remove_embedded`. Removing
+writes the whole file anew, so it is refused for encrypted and signed PDFs:
+remove the information before you sign.
+
+With `system_fonts(false)`, both backends can render graphics without bundled
+fonts. Blitz may omit unavailable text. Raikiri returns `Error::Asset` for HTML
+text with no usable face during PDF rendering, including individual batch
+items. Add a matching font with `AssetBundle::add_font_file` for these documents.
+
+Both backends honor `EngineBuilder::serialize_settings` for HTML, templates and
+batches. With Raikiri, keep tagging enabled in the settings for tagged output.
+PDF/UA-1 also requires XMP metadata and a compatible PDF version. Select
+`pdf_ua(true)` when using the UA1 validator. Raikiri rejects `ascii_compatible`
+when rotating pages or merging deferred content during streaming because
+these operations require a binary PDF rewrite. Page breaks can differ between engines.
+Check the [CSS comparison](docs/css-support.md) before migrating documents.
+
+### Number of pages in the text
+
+Page margin boxes show the number of pages with `counter(pages)`. To show it in
+the text of the document, mark an element (Raikiri only, and not with
+`--stream`):
+
+```html
+<p>This report has <span data-fulgur-value="pages">00</span> pages.</p>
+```
+
+The number is known after layout, so fulgur draws it in place of the digits you
+put there, and nothing moves to make room:
+
+- Use as many digits as you expect, such as `00`. An empty element has room for
+  two.
+- To line the number up in a wider space, make the element an `inline-block`
+  with a width and a `text-align`, and put nothing else in it.
+- You get a warning when the number does not fit, or when the element does not
+  show it, for example because it has other text than digits.
+
+The number uses the default digits of the font. A bookmark or `string-set` made
+from the text still has the digits you put there; for bookmarks you get a
+warning.
 
 ## CLI Usage
 
@@ -130,6 +267,10 @@ fulgur render --pdf-ua --language en -o report.pdf report.html
 | `--tagged` | Enable Tagged PDF output (structure tree for accessibility) | false |
 | `--pdf-ua` | Enable PDF/UA-1 conformance (implies `--tagged` and `--bookmarks`) | false |
 | `--stdin` | Read HTML from stdin | false |
+| `--engine <ENGINE>` | Layout engine (`blitz` or experimental `raikiri`) | blitz |
+| `--stream` | Incrementally lay out HTML or MiniJinja output (Raikiri only) | false |
+| `--info <FILE>` | Write pages, positions, headings, links and warnings to a JSON file (Raikiri only) | — |
+| `--embed-info` | Attach that JSON to the PDF (Raikiri only) | false |
 
 ## Library Usage
 
