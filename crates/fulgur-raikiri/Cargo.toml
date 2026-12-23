@@ -28,9 +28,6 @@ raikiri-traits = "0.0.18"
 url = "2.5"
 percent-encoding = "2"
 log = "0.4"
-# The versions Raikiri uses, to read stylesheets and shape text as it does.
-cssparser = "0.37"
-harfrust = "0.16"
 flpdf = "0.10"
 tempfile = "3"
 

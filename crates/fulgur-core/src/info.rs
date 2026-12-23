@@ -247,9 +247,9 @@ pub enum WarningKind {
     ResourceNotLoaded,
     /// Text that is in the document but not in the PDF.
     TextNotDrawn,
-    /// `counter(pages)` may show a wrong total: the document changes that
-    /// counter, or the right total changes the number of pages.
-    PageTotalUnsettled,
+    /// The number of pages is not shown where the document asks for it, or it
+    /// does not fit there.
+    PageTotal,
     /// Something is drawn or placed other than asked.
     Layout,
     /// The HTML has a mistake that the parser repaired.

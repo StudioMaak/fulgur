@@ -90,13 +90,12 @@ pub(super) fn render_generated(
     produce: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<Vec<u8>> {
     let options = &renderer.options;
-    with_resources(source, config, renderer, |shared, document_url| {
-        let stylesheets: &[&str] = if config.effective_bookmarks() {
-            &[bookmarks::heading_stylesheet()]
-        } else {
-            &[]
-        };
-        let resources = &shared.with_stylesheets(stylesheets);
+    let css: &[&str] = if config.effective_bookmarks() {
+        &[bookmarks::heading_stylesheet()]
+    } else {
+        &[]
+    };
+    with_resources(source, config, renderer, css, |resources, document_url| {
         let failure = Rc::new(RefCell::new(None));
         let registrations = if config.effective_bookmarks() {
             bookmarks::registrations()

@@ -1,846 +1,448 @@
-//! The number of pages in the document body: `counter(pages)` in the
-//! generated content of an element.
+//! The number of pages in the document body.
+//!
+//! An element with `data-fulgur-value="pages"` shows the number of pages. The
+//! number is only known after layout, so the element is laid out with a
+//! stand-in, digits in its text or generated content, and the number is drawn
+//! in place of those. Nothing moves to make room: the stand-in reserves it, or
+//! the width of the element when that is an inline block with nothing else in
+//! it. Other boxes can have something else in their free space, such as a
+//! float.
+//!
+//! Every marked element shows the number or is reported. What is filled in is
+//! what is known to come out right; anything else keeps its text.
 //!
 //! Raikiri resolves the `pages` counter (CSS Paged Media 3 §7.1) in page
-//! margin boxes. In the body it is a counter like any other, which nothing
-//! sets, because the total is only known after layout. This module sets it on
-//! the root element. The first layout runs with a two-digit placeholder, and
-//! when the real total has two digits as well, those digits replace the
-//! placeholder's glyphs while the pages are drawn.
-//!
-//! That is only done for a plain total: decimal digits between plain text in a
-//! pseudo-element, and nothing in the stylesheets that could show the total
-//! in another place or in another way. A document with anything else that may
-//! show the total is laid out again with the real one, and so is one where
-//! the digits would move the text around them.
+//! margin boxes only. In the body `counter(pages)` is a counter of the
+//! document, which is reported where it is drawn.
 
-use cssparser::{ParseError, Parser, ParserInput, Token};
+use crate::info;
+use fulgur_core::info::{HeadingInfo, Warning, WarningKind};
 use raikiri_dom::{Glyph, PositionedGlyphRun, RunSource};
-use raikiri_html::{DocumentLayout, GeneratedKind, HtmlDocument, NodeId, Page};
-use raikiri_style::property::{
-    ContentComponent, ContentTextKeyword, CounterStyle, DisplayValue, TextTransform,
+use raikiri_html::{
+    DocumentLayout, DomView, FragmentKind, GeneratedKind, HtmlDocument, NodeId, Page,
 };
+use raikiri_style::property::{ContentComponent, Direction, DisplayValue, TextAlign, Visibility};
 use raikiri_style::{ComputedValues, PseudoElem};
-use raikiri_traits::{Dom, Element, Node};
 use skrifa::MetadataProvider;
-use std::collections::{HashMap, HashSet};
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 
+const ATTRIBUTE: &str = "data-fulgur-value";
+const VALUE: &str = "pages";
 const COUNTER: &str = "pages";
 
-/// The total the first layout runs with: two times the same digit, so that
-/// a run that shows only part of it is noticed.
-const PLACEHOLDER: u32 = 88;
-const PLACEHOLDER_TEXT: &str = "88";
-const PLACEHOLDER_DIGIT: char = '8';
+/// Room for two digits in a marked element that is empty. Any rule of the
+/// document or the bundle for its `::after` wins.
+pub(crate) const STAND_IN_STYLESHEET: &str =
+    "@layer { :where([data-fulgur-value=\"pages\"]:empty)::after { content: \"00\" } }";
 
-/// How often a document is laid out at most. The total can change the number
-/// of pages it counts, and then need not settle.
-const MAX_LAYOUTS: u32 = 4;
+/// How far, in px, a number can stick out before it is reported. It allows
+/// for rounding.
+const TOLERANCE: f32 = 0.5;
 
-/// Said when the document is drawn with a wrong total.
-pub(crate) const UNSETTLED: &str = "counter(pages) may show a wrong total: the document \
-     changes that counter, or the right total changes the number of pages";
-
-/// The total one layout runs with.
-#[derive(Clone, Copy)]
-pub(crate) struct Attempt {
-    total: u32,
-    layouts: u32,
-    reach: Reach,
+/// What the cascade says about generated content, which is not known after
+/// layout.
+#[derive(Default)]
+pub(crate) struct Generated {
+    /// The pseudo-elements that show `counter(pages)`.
+    counters: HashSet<(NodeId, GeneratedKind)>,
+    /// How many pieces of generated content elements have.
+    pieces: HashMap<NodeId, usize>,
 }
 
-/// Where the counter is set.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reach {
-    /// On the root element, which is enough for most documents.
-    Root,
-    /// On every element, `::before` and `::after`.
-    Everywhere,
-    /// Nowhere: the document has a counter named `pages` of its own.
-    Nowhere,
-}
-
-impl Attempt {
-    pub(crate) fn first() -> Self {
-        Self {
-            total: PLACEHOLDER,
-            layouts: 1,
-            reach: Reach::Root,
-        }
-    }
-
-    fn is_placeholder(self) -> bool {
-        self.layouts == 1
-    }
-
-    fn with_total(self, total: u32) -> Self {
-        Self {
-            total,
-            layouts: self.layouts + 1,
-            ..self
-        }
-    }
-
-    /// The attempt to parse the document for instead, when this one does not
-    /// set the counter in the right places.
-    pub(crate) fn reaching(self, usage: &Usage) -> Option<Self> {
-        let reach = match self.reach {
-            Reach::Nowhere => return None,
-            _ if usage.own_counter => Reach::Nowhere,
-            // Where the total is not known to be shown, any element may.
-            Reach::Root if !usage.reached || matches!(usage.shown, Shown::Otherwise) => {
-                Reach::Everywhere
-            }
-            _ => return None,
-        };
-        Some(Self { reach, ..self })
-    }
-
-    /// A user-origin rule that sets the counter for the whole document.
-    ///
-    /// `counter-set` applies after `counter-reset` and `counter-increment`,
-    /// so counters the document resets on its root are left alone. A
-    /// `counter-set` of the document itself takes the place of this one; then
-    /// the counter is set everywhere, so that an element is only missed when
-    /// the document has a `counter-set` for it and its pseudo-element both.
-    pub(crate) fn stylesheet(self) -> String {
-        let selector = match self.reach {
-            Reach::Root => ":where(html)",
-            Reach::Everywhere => ":where(*), :where(*)::before, :where(*)::after",
-            Reach::Nowhere => return String::new(),
-        };
-        format!(
-            "@layer {{ {selector} {{ counter-set: {COUNTER} {} }} }}",
-            self.total
-        )
-    }
-
-    /// Whether `style` sets the counter to the total of this attempt.
-    fn is_set_by(self, style: &ComputedValues) -> bool {
-        // An element without a box has no effect on counters.
-        !matches!(style.display, DisplayValue::None | DisplayValue::Contents)
-            && (style.counter_set.iter())
-                .any(|(name, value)| name == COUNTER && u32::try_from(*value) == Ok(self.total))
-    }
-
-    /// Whether `style` has a counter named `pages` that is not of this module.
-    fn is_changed_by(self, style: &ComputedValues) -> bool {
-        style.counter_reset.iter().any(|(name, _)| name == COUNTER)
-            || style
-                .counter_increment
-                .iter()
-                .any(|(name, _)| name == COUNTER)
-            || (style.counter_set.iter())
-                .any(|(name, value)| name == COUNTER && u32::try_from(*value) != Ok(self.total))
-    }
-}
-
-type Source = (NodeId, GeneratedKind);
-
-/// How the body of a document uses the page total.
-pub(crate) struct Usage {
-    shown: Shown,
-    /// Whether the counter is set wherever the total is shown.
-    reached: bool,
-    /// Whether the document has a counter named `pages` of its own.
-    own_counter: bool,
-}
-
-enum Shown {
-    /// Not at all.
-    Nowhere,
-    /// Only in these pseudo-elements, as decimal digits between plain text.
-    Digits {
-        sources: HashSet<Source>,
-        in_running_element: bool,
-    },
-    /// In some way that the digits cannot be filled in for.
-    Otherwise,
-    /// Not at all: the document has a counter `pages` of its own, which is
-    /// shown instead. Whether that is the total is not known.
-    Overridden,
-}
-
-impl Usage {
-    /// The use of the total in `document`, parsed for `attempt`.
-    /// `bundled_css` holds the stylesheets the caller added to the document's
-    /// own, and `labels` says whether bookmark labels are read.
-    pub(crate) fn of(
-        document: &HtmlDocument,
-        bundled_css: &[String],
-        labels: bool,
-        attempt: Attempt,
-    ) -> Self {
-        let mut usage = Self {
-            shown: Shown::Nowhere,
-            reached: true,
-            own_counter: false,
-        };
-        let cascade = document.cascade();
-        let style_of = |node: NodeId| cascade.computed.get(node.0 as usize);
-        if attempt.reach == Reach::Nowhere {
-            usage.shown = Shown::Overridden;
-            return usage;
-        }
-        // The elements that show the total, with the style of the
-        // pseudo-element that does. Not all of them when `elsewhere` is set.
-        let mut users = Vec::new();
-        let mut sources = HashSet::new();
-        let mut fillable = true;
-        for ((node, pseudo), style) in &cascade.pseudo {
-            // It styles the text of a pseudo-element at the start of a line.
-            if *pseudo == PseudoElem::FirstLine || *pseudo == PseudoElem::FirstLetter {
-                fillable &= plain_digits(style);
-            }
-            let content = &style.content;
-            let in_alt = content.alt().is_some_and(|alt| alt.iter().any(shows_total));
-            if !in_alt && !content.iter().any(shows_total) {
-                continue;
-            }
-            let node = NodeId(node.0);
-            users.push((node, Some(&**style)));
+impl Generated {
+    pub(crate) fn of(document: &HtmlDocument) -> Self {
+        let mut generated = Self::default();
+        for ((node, pseudo), style) in &document.cascade().pseudo {
             let kind = match pseudo {
                 PseudoElem::Before => GeneratedKind::Before,
                 PseudoElem::After => GeneratedKind::After,
                 PseudoElem::Marker => GeneratedKind::Marker,
-                _ => {
-                    fillable = false;
-                    continue;
-                }
-            };
-            fillable &= !in_alt && content.iter().all(keeps_digits_apart) && plain_digits(style);
-            sources.insert((node, kind));
-        }
-        for (index, style) in cascade.computed.iter().enumerate() {
-            for (_, value) in style.string_set.iter() {
-                if value.iter().any(shows_total) {
-                    fillable = false;
-                    users.push((NodeId(index as u64), None));
-                }
-                // The text of a pseudo-element can be copied to other places.
-                fillable &= !value.iter().any(|item| {
-                    matches!(item, ContentComponent::Content { keyword }
-                        if *keyword != ContentTextKeyword::Text)
-                });
-            }
-        }
-
-        let css = Mentions::of(document, bundled_css, labels, !users.is_empty());
-        // The text of a stylesheet that a bundled one imports is not known.
-        let unread = bundled_css.iter().any(|css| contains(css, "@import"));
-        // The cascade read here has the default print viewport. Layout runs
-        // it again for the page size, and a rule behind a media feature can
-        // then apply differently.
-        let conditional = css.media_feature && css.counter;
-        let in_label = labels && css.counter_in_label;
-        let elsewhere = conditional || in_label || unread;
-        if users.is_empty() && !elsewhere {
-            return usage;
-        }
-
-        usage.own_counter = (cascade.computed.iter())
-            .chain(cascade.pseudo.values().map(|style| &**style))
-            .any(|style| attempt.is_changed_by(style))
-            || (css.media_feature && css.own_counter);
-        let parents = parents(document);
-        let running = in_running_elements(document);
-        // Raikiri lays a running element out apart from the document, without
-        // the counters of its ancestors.
-        let sets = |node: NodeId| style_of(node).is_some_and(|style| attempt.is_set_by(style));
-        let set_for = |mut node: NodeId| loop {
-            if sets(node) {
-                return true;
-            }
-            match parents.get(&node) {
-                Some(parent) if running.contains(&node) == running.contains(parent) => {
-                    node = *parent;
-                }
-                _ => return false,
-            }
-        };
-        usage.reached = users.iter().all(|(node, pseudo)| {
-            pseudo.is_some_and(|style| attempt.is_set_by(style)) || set_for(*node)
-        }) && (!in_label || root_element(document).is_some_and(sets));
-        usage.shown = if elsewhere || !fillable || css.copies_text {
-            Shown::Otherwise
-        } else {
-            Shown::Digits {
-                sources,
-                in_running_element: users.iter().any(|(node, _)| running.contains(node)),
-            }
-        };
-        usage
-    }
-}
-
-#[cfg(test)]
-impl Usage {
-    pub(crate) fn is_nowhere(&self) -> bool {
-        matches!(self.shown, Shown::Nowhere)
-    }
-}
-
-/// The root element of `document`.
-fn root_element(document: &HtmlDocument) -> Option<NodeId> {
-    let dom = document.dom();
-    dom.child_ids(dom.root_id()).into_iter().find(|&node| {
-        dom.node(node)
-            .is_some_and(|node| node.as_element().is_some())
-    })
-}
-
-/// The parent of every node of `document`.
-fn parents(document: &HtmlDocument) -> HashMap<NodeId, NodeId> {
-    let dom = document.dom();
-    let mut parents = HashMap::new();
-    let mut pending = vec![dom.root_id()];
-    while let Some(parent) = pending.pop() {
-        for node in dom.child_ids(parent) {
-            parents.insert(node, parent);
-            pending.push(node);
-        }
-    }
-    parents
-}
-
-/// The running elements of `document` and everything inside them.
-fn in_running_elements(document: &HtmlDocument) -> HashSet<NodeId> {
-    let dom = document.dom();
-    let mut pending: Vec<NodeId> = document
-        .cascade()
-        .computed
-        .iter()
-        .enumerate()
-        .filter(|(_, style)| !style.running_templates.is_empty())
-        .map(|(index, _)| NodeId(index as u64))
-        .collect();
-    let mut inside = HashSet::new();
-    while let Some(node) = pending.pop() {
-        if inside.insert(node) {
-            pending.extend(dom.child_ids(node));
-        }
-    }
-    inside
-}
-
-/// What the text of stylesheets says about the total, where the cascade does
-/// not tell.
-#[derive(Default)]
-struct Mentions {
-    /// A query with a feature, such as `@media (width > 10cm)`.
-    media_feature: bool,
-    /// The counter `pages`, or one named by a variable, outside `@page` rules.
-    counter: bool,
-    /// A counter `pages` that the document changes, outside `@page` rules.
-    own_counter: bool,
-    /// The counter `pages`, or a variable, in a `bookmark-label`.
-    counter_in_label: bool,
-    /// A function that copies the text of a pseudo-element.
-    copies_text: bool,
-}
-
-/// Whether `text` contains `word`, which is in lower case, in any case.
-fn contains(text: &str, word: &str) -> bool {
-    text.as_bytes()
-        .windows(word.len())
-        .any(|part| part.eq_ignore_ascii_case(word.as_bytes()))
-}
-
-/// How deep blocks in a stylesheet are followed.
-const MAX_CSS_DEPTH: u32 = 64;
-
-#[derive(Clone, Copy, Default)]
-struct Block {
-    depth: u32,
-    in_page_rule: bool,
-    in_label: bool,
-    /// In a function that shows a counter.
-    in_counter: bool,
-}
-
-impl Mentions {
-    /// What the stylesheets of `document` say, and with `labels` its `style`
-    /// attributes. `used` tells that the cascade shows the total somewhere.
-    fn of(document: &HtmlDocument, bundled_css: &[String], labels: bool, used: bool) -> Self {
-        let mut css = Self::default();
-        let sheets = document.stylesheet_sources();
-        let texts = || {
-            sheets
-                .iter()
-                .flat_map(|sheet| &sheet.parts)
-                .map(|part| part.source.as_str())
-                .chain(bundled_css.iter().map(String::as_str))
-        };
-        // Most documents do not need the closer look. A backslash can hide
-        // the name, and a variable can hold it.
-        let may_show =
-            |text: &str| text.contains(COUNTER) || text.contains('\\') || contains(text, "var(");
-        if used || texts().any(may_show) {
-            css.media_feature = sheets
-                .iter()
-                .flat_map(|sheet| {
-                    let parts = sheet.parts.iter().flat_map(|part| &part.media);
-                    sheet.media.iter().chain(parts)
-                })
-                .any(|media| media.contains('('));
-            texts().for_each(|text| css.read(text));
-        }
-        css.read_style_attributes(document, labels);
-        css
-    }
-
-    fn read(&mut self, css: &str) {
-        self.read_block(
-            &mut Parser::new(&mut ParserInput::new(css)),
-            Block::default(),
-        );
-    }
-
-    /// Read the `style` attributes that can hold the counter, and with
-    /// `labels` those that can hold a bookmark label.
-    fn read_style_attributes(&mut self, document: &HtmlDocument, labels: bool) {
-        let dom = document.dom();
-        let mut pending = vec![dom.root_id()];
-        while let Some(node) = pending.pop() {
-            if let Some(node) = dom.node(node)
-                && let Some(element) = node.as_element()
-                && let Some(style) = element.attr("style")
-                && (style.contains(COUNTER)
-                    || style.contains('\\')
-                    || (labels && contains(style, "bookmark-label")))
-            {
-                self.read(style);
-            }
-            pending.extend(dom.child_ids(node));
-        }
-    }
-
-    /// Note the total, or what may be the total, in `block`.
-    fn show_total(&mut self, block: Block) {
-        self.counter |= !block.in_page_rule;
-        self.counter_in_label |= block.in_label;
-    }
-
-    fn read_block(&mut self, parser: &mut Parser<'_, '_>, block: Block) {
-        if block.depth > MAX_CSS_DEPTH {
-            *self = Self {
-                media_feature: true,
-                counter: true,
-                own_counter: true,
-                counter_in_label: true,
-                copies_text: true,
-            };
-            return;
-        }
-        let mut in_label = block.in_label;
-        let mut in_counter_property = false;
-        let mut at_rule = String::new();
-        while let Ok(token) = parser.next().cloned() {
-            let mut inner = Block {
-                depth: block.depth + 1,
-                in_label,
-                ..block
-            };
-            match token {
-                Token::AtKeyword(name) => {
-                    at_rule = name.to_ascii_lowercase();
-                    continue;
-                }
-                Token::Semicolon => {
-                    at_rule.clear();
-                    in_label = false;
-                    in_counter_property = false;
-                    continue;
-                }
-                Token::Ident(name) => {
-                    in_label |= name.eq_ignore_ascii_case("bookmark-label");
-                    in_counter_property |= ["counter-reset", "counter-increment", "counter-set"]
-                        .iter()
-                        .any(|property| name.eq_ignore_ascii_case(property));
-                    self.own_counter |=
-                        *name == *COUNTER && in_counter_property && !block.in_page_rule;
-                    if *name == *COUNTER && block.in_counter {
-                        self.show_total(block);
-                    }
-                    continue;
-                }
-                Token::Function(name) => {
-                    let is = |names: &[&str]| names.iter().any(|of| name.eq_ignore_ascii_case(of));
-                    if is(&["var"]) && (block.in_counter || in_label) {
-                        self.show_total(inner);
-                    }
-                    inner.in_counter |=
-                        is(&["counter", "counters", "target-counter", "target-counters"]);
-                    self.copies_text |= name.eq_ignore_ascii_case("target-text");
-                    if name.eq_ignore_ascii_case("content") {
-                        self.copies_text |= parser
-                            .parse_nested_block(|parser| -> Result<bool, ParseError<'_, ()>> {
-                                Ok(parser
-                                    .expect_ident()
-                                    .is_ok_and(|text| !text.eq_ignore_ascii_case("text")))
-                            })
-                            .unwrap_or(true);
-                        continue;
-                    }
-                }
-                Token::ParenthesisBlock => {
-                    self.media_feature |=
-                        ["media", "import", "container"].contains(&at_rule.as_str());
-                }
-                Token::CurlyBracketBlock => {
-                    inner.in_page_rule |= at_rule == "page";
-                    at_rule.clear();
-                }
-                Token::SquareBracketBlock => {}
                 _ => continue,
-            }
-            let _ = parser.parse_nested_block(|parser| -> Result<(), ParseError<'_, ()>> {
-                self.read_block(parser, inner);
-                Ok(())
-            });
-        }
-    }
-}
-
-/// Whether `item` shows the page total.
-fn shows_total(item: &ContentComponent) -> bool {
-    match item {
-        ContentComponent::Counter { name, .. }
-        | ContentComponent::Counters { name, .. }
-        | ContentComponent::TargetCounter { name, .. }
-        | ContentComponent::TargetCounters { name, .. } => name == COUNTER,
-        _ => false,
-    }
-}
-
-/// Whether `item` is the total in decimal digits, or text that cannot be
-/// mistaken for the placeholder.
-fn keeps_digits_apart(item: &ContentComponent) -> bool {
-    match item {
-        ContentComponent::Counter { name, style } => {
-            name == COUNTER && *style == CounterStyle::Decimal
-        }
-        ContentComponent::Literal(text) => !text.contains(PLACEHOLDER_DIGIT),
-        _ => false,
-    }
-}
-
-/// Whether `style` shows digits as the characters they are, with the glyphs
-/// the font has for them by default. Another style can change one digit and
-/// not the next, as `slashed-zero` does.
-fn plain_digits(style: &ComputedValues) -> bool {
-    let initial = ComputedValues::initial();
-    matches!(
-        style.text_transform,
-        TextTransform::None
-            | TextTransform::Capitalize
-            | TextTransform::Uppercase
-            | TextTransform::Lowercase
-    ) && style.font_feature_settings == initial.font_feature_settings
-        && style.font_variant_numeric == initial.font_variant_numeric
-        && style.font_variant_position == initial.font_variant_position
-        && style.font_variant_caps == initial.font_variant_caps
-        && style.font_variant_east_asian == initial.font_variant_east_asian
-}
-
-/// What to do with a finished layout.
-pub(crate) enum Plan {
-    /// Draw it, filling in the total where there is one to fill in.
-    Draw(Option<Fill>),
-    /// Lay the document out again.
-    Again(Attempt),
-    /// Draw it although it shows a wrong total: laying it out with the right
-    /// one changes the number of pages every time, or the document hides the
-    /// counter.
-    Unsettled,
-}
-
-/// Decide whether `document`, laid out by `attempt`, can be drawn.
-pub(crate) fn plan(document: &DocumentLayout, usage: Usage, attempt: Attempt) -> Plan {
-    let pages = document.page_count();
-    if matches!(usage.shown, Shown::Overridden) {
-        return Plan::Unsettled;
-    }
-    // Layout has the last word on where the total is shown. A later attempt
-    // is only made for a total that is shown, whatever `usage` says.
-    let stray = attempt.is_placeholder() && shows_stray_placeholder(document, &usage.shown);
-    if attempt.is_placeholder() && matches!(usage.shown, Shown::Nowhere) && !stray {
-        return Plan::Draw(None);
-    }
-    if pages == attempt.total {
-        return if usage.reached {
-            Plan::Draw(None)
-        } else {
-            Plan::Unsettled
-        };
-    }
-    if attempt.is_placeholder()
-        && usage.reached
-        && !stray
-        && let Shown::Digits {
-            sources,
-            in_running_element,
-        } = usage.shown
-        && let Some(fill) = Fill::new(sources, in_running_element, pages)
-        && fill.fits(document)
-    {
-        return Plan::Draw(Some(fill));
-    }
-    if attempt.layouts >= MAX_LAYOUTS {
-        return Plan::Unsettled;
-    }
-    let next = attempt.with_total(pages);
-    Plan::Again(if stray {
-        Attempt {
-            reach: Reach::Everywhere,
-            ..next
-        }
-    } else {
-        next
-    })
-}
-
-/// Whether generated text of `document` has the placeholder where `shown`
-/// does not expect it. It can also be a number of the document itself, such
-/// as that of a list item; then the next layout is the same but for that.
-fn shows_stray_placeholder(document: &DocumentLayout, shown: &Shown) -> bool {
-    let stray = |run: &PositionedGlyphRun<'_>, source: &dyn Fn(NodeId) -> Option<NodeId>| {
-        let RunSource::Generated(node, kind) = run.source else {
-            return false;
-        };
-        let expected = match shown {
-            Shown::Digits { sources, .. } => {
-                source(node).is_some_and(|node| sources.contains(&(node, kind)))
-            }
-            Shown::Nowhere => false,
-            // Laid out again in any case.
-            Shown::Otherwise | Shown::Overridden => true,
-        };
-        !expected && run.text.contains(PLACEHOLDER_TEXT)
-    };
-    document.pages().any(|page| {
-        page.text_runs().iter().any(|run| stray(run, &Some))
-            || page.margin_boxes().iter().any(|margin_box| {
-                // An error here comes back when the page is drawn.
-                let Ok(Some(running)) = page.margin_box_running_element(margin_box) else {
-                    return false;
-                };
-                let source = |node| running.layout.source_node(node);
-                let runs = running.layout.page().text_runs();
-                runs.iter().any(|run| stray(run, &source))
-            })
-    })
-}
-
-/// The digits to draw in place of the placeholder.
-pub(crate) struct Fill {
-    in_running_element: bool,
-    sources: HashSet<Source>,
-    digits: String,
-}
-
-/// The new text and glyphs of a run.
-pub(crate) struct Filled {
-    index: usize,
-    text: String,
-    glyphs: Vec<Glyph>,
-}
-
-impl Fill {
-    fn new(sources: HashSet<Source>, in_running_element: bool, pages: u32) -> Option<Self> {
-        let digits = pages.to_string();
-        (digits.len() == PLACEHOLDER_TEXT.len()).then_some(Self {
-            in_running_element,
-            sources,
-            digits,
-        })
-    }
-
-    /// Whether every placeholder drawn on the pages can be filled in.
-    fn fits(&self, document: &DocumentLayout) -> bool {
-        document.pages().all(|page| {
-            self.fits_runs(&page.text_runs(), Some)
-                && (!self.in_running_element || self.fits_margin_boxes(&page))
-        })
-    }
-
-    fn fits_margin_boxes(&self, page: &Page<'_>) -> bool {
-        page.margin_boxes().iter().all(|margin_box| {
-            // An error here comes back when the page is drawn.
-            let Ok(Some(running)) = page.margin_box_running_element(margin_box) else {
-                return true;
             };
-            self.fits_runs(&running.layout.page().text_runs(), |node| {
-                running.layout.source_node(node)
-            })
-        })
+            let node = NodeId(node.0);
+            if style.content.iter().any(shows_counter) {
+                generated.counters.insert((node, kind));
+            }
+            *generated.pieces.entry(node).or_default() += style.content.iter().count();
+        }
+        generated
+    }
+}
+
+fn shows_counter(item: &ContentComponent) -> bool {
+    matches!(item,
+        ContentComponent::Counter { name, .. } | ContentComponent::Counters { name, .. }
+            if name == COUNTER)
+}
+
+/// A marked element.
+#[derive(Default)]
+struct Mark {
+    /// The number of text nodes in it, without blank ones.
+    texts: usize,
+    /// The number of elements, texts and pieces of generated content in it.
+    pieces: usize,
+    /// Whether the document hides it.
+    hidden: bool,
+}
+
+/// The number of pages of a document, and where it is shown.
+#[derive(Default)]
+pub(crate) struct PageTotal {
+    /// The number between two spaces, which the text it replaces can have.
+    padded: String,
+    marks: HashMap<NodeId, Mark>,
+    /// The marked elements and everything in them, by the marked element.
+    marked: HashMap<NodeId, NodeId>,
+    /// The elements around the marked ones.
+    around: HashSet<NodeId>,
+    generated: Generated,
+    /// The values asked for that do not exist.
+    unknown: BTreeSet<String>,
+}
+
+/// What drawing found out. Pages are given by their numbers.
+#[derive(Default)]
+pub(crate) struct Drawn {
+    /// The marked elements that show the number.
+    shown: HashSet<NodeId>,
+    /// The pages with a marked element that keeps its text.
+    kept: BTreeSet<u32>,
+    /// The pages where the number does not fit in its place.
+    tight: BTreeSet<u32>,
+    /// The pages that show `counter(pages)`.
+    counter: BTreeSet<u32>,
+}
+
+impl PageTotal {
+    pub(crate) fn new(document: &DocumentLayout, generated: Generated) -> Self {
+        let mut total = Self {
+            padded: format!(" {} ", document.page_count()),
+            generated,
+            ..Self::default()
+        };
+        let Some(first) = document.page(0) else {
+            return total;
+        };
+        let dom = first.dom();
+        let mut pending = vec![(dom.root(), None)];
+        while let Some((node, mut mark)) = pending.pop() {
+            match (mark, dom.attr(node, ATTRIBUTE)) {
+                (None, Some(VALUE)) => {
+                    mark = Some(node);
+                    let hidden = is_hidden(&first, dom, node);
+                    total.marks.insert(
+                        node,
+                        Mark {
+                            hidden,
+                            ..Mark::default()
+                        },
+                    );
+                    let parents = std::iter::successors(dom.parent(node), |&node| dom.parent(node));
+                    for parent in parents {
+                        if !total.around.insert(parent) {
+                            break;
+                        }
+                    }
+                }
+                (None, Some(value)) => {
+                    total.unknown.insert(value.to_owned());
+                }
+                _ => {}
+            }
+            if let Some(mark) = mark {
+                total.marked.insert(node, mark);
+                let counts = total.marks.entry(mark).or_default();
+                let is_text = dom.text(node).is_some_and(|text| !text.trim().is_empty());
+                counts.texts += usize::from(is_text);
+                let is_inside = node != mark && dom.local_name(node).is_some();
+                counts.pieces += usize::from(is_text || is_inside);
+                counts.pieces += total.generated.pieces.get(&node).copied().unwrap_or(0);
+            }
+            pending.extend(dom.children(node).map(|child| (child, mark)));
+        }
+        total
     }
 
-    fn fits_runs(
-        &self,
-        runs: &[PositionedGlyphRun<'_>],
-        source: impl Fn(NodeId) -> Option<NodeId>,
-    ) -> bool {
-        self.fill(runs, source).is_some_and(|filled| {
-            filled
-                .iter()
-                .all(|filled| shapes_alike(runs, filled).unwrap_or(false))
-        })
+    fn digits(&self) -> &str {
+        self.padded.trim()
     }
 
-    /// The runs of `runs` that show the placeholder, with the digits in its
-    /// place. `source` maps a node of the runs to the document's. `None` when
-    /// some placeholder cannot be replaced glyph by glyph.
-    pub(crate) fn fill(
-        &self,
-        runs: &[PositionedGlyphRun<'_>],
+    /// The text of `page`, with the number in place of the digits of the
+    /// marked elements. `source` maps a node of the page to the document's.
+    pub(crate) fn text_runs<'a>(
+        &'a self,
+        page: &Page<'a>,
         source: impl Fn(NodeId) -> Option<NodeId>,
-    ) -> Option<Vec<Filled>> {
-        let mut filled = Vec::new();
+        number: u32,
+        drawn: &mut Drawn,
+    ) -> Vec<PositionedGlyphRun<'a>> {
+        let mut runs = page.text_runs();
+        if self.marks.is_empty() && self.generated.counters.is_empty() {
+            return runs;
+        }
+        // The text of each marked element, `None` when it has more than one.
+        let mut texts: HashMap<NodeId, Option<usize>> = HashMap::new();
         for (index, run) in runs.iter().enumerate() {
-            let RunSource::Generated(node, kind) = run.source else {
-                continue;
+            let (node, kind) = match run.source {
+                RunSource::Text(node) | RunSource::Ellipsis(node) => (source(node), None),
+                RunSource::Generated(node, kind) => (source(node), Some(kind)),
+                _ => continue,
             };
-            if !run.text.contains(PLACEHOLDER_DIGIT)
-                || !source(node).is_some_and(|node| self.sources.contains(&(node, kind)))
-            {
-                continue;
+            let Some(node) = node else { continue };
+            if let Some(&mark) = self.marked.get(&node) {
+                if kind != Some(GeneratedKind::Marker) && !run.text.trim().is_empty() {
+                    texts
+                        .entry(mark)
+                        .and_modify(|index| *index = None)
+                        .or_insert(Some(index));
+                }
+            } else if kind.is_some_and(|kind| self.generated.counters.contains(&(node, kind))) {
+                drawn.counter.insert(number);
             }
-            filled.push(self.fill_run(index, run)?);
         }
-        Some(filled)
+        for (mark, index) in texts {
+            let is_single = self.marks.get(&mark).is_some_and(|mark| mark.texts <= 1);
+            let fits = index
+                .filter(|_| is_single)
+                .and_then(|index| self.fill(&mut runs[index], page, mark, &source));
+            match fits {
+                Some(fits) => {
+                    drawn.shown.insert(mark);
+                    if !fits {
+                        drawn.tight.insert(number);
+                    }
+                }
+                None => {
+                    drawn.kept.insert(number);
+                }
+            }
+        }
+        runs
     }
 
-    fn fill_run(&self, index: usize, run: &PositionedGlyphRun<'_>) -> Option<Filled> {
-        // A line break, `::first-letter` or clipped text can split the
-        // placeholder over runs.
-        let text = run.text.replace(PLACEHOLDER_TEXT, &self.digits);
-        let placeholders = run.text.matches(PLACEHOLDER_TEXT).count();
-        let digits = run.text.matches(PLACEHOLDER_DIGIT).count();
-        if run.vertical || digits != placeholders * PLACEHOLDER_TEXT.len() {
+    /// Draw the number in place of the digits of `run`, the text of the
+    /// element `mark`. Whether it fits there; `None` when `run` is not changed
+    /// because it is not known how.
+    fn fill<'a>(
+        &'a self,
+        run: &mut PositionedGlyphRun<'a>,
+        page: &Page<'a>,
+        mark: NodeId,
+        source: impl Fn(NodeId) -> Option<NodeId>,
+    ) -> Option<bool> {
+        let digits = digits(run.text)?;
+        if run.color.a == 0 || run.font_size <= 0.0 {
             return None;
         }
-        let font = skrifa::FontRef::from_index(run.font.data.as_bytes(), run.font.index).ok()?;
-        let glyph = |digit: char| Some(font.charmap().map(digit)?.to_u32());
-        let placeholder = glyph(PLACEHOLDER_DIGIT)?;
-        let mut glyphs = run.glyphs.clone();
-        for (at, _) in run.text.match_indices(PLACEHOLDER_DIGIT) {
-            let mut shown = glyphs
-                .iter_mut()
-                .filter(|glyph| glyph.text_range.contains(&at));
-            let (Some(shown), None) = (shown.next(), shown.next()) else {
-                return None;
-            };
-            // Another glyph than the character's own means that the font
-            // shaped the text around it.
-            if shown.text_range.len() != 1 || shown.id != placeholder {
-                return None;
-            }
-            shown.id = glyph(char::from(text.as_bytes()[at]))?;
+        let node = match run.source {
+            RunSource::Text(node) => page.dom().parent(node)?,
+            RunSource::Generated(node, _) => node,
+            _ => return None,
+        };
+        let spacing = page.computed(node)?.letter_spacing.px();
+        let replaced = |glyph: &&Glyph| {
+            glyph.text_range.start < digits.end && glyph.text_range.end > digits.start
+        };
+        let old: f32 = (run.glyphs.iter().filter(replaced))
+            .map(|glyph| glyph.advance)
+            .sum();
+        // The spaces around the digits stay.
+        let trailing = run.text.len() - digits.end;
+        let text = &self.padded[1 - digits.start..self.padded.len() - 1 + trailing];
+        let shown = digits.start..digits.start + self.digits().len();
+        let new = self.glyphs(run, &digits, spacing)?;
+        let extra = new.iter().map(|glyph| glyph.advance).sum::<f32>() - old;
+
+        let is_alone = self.marks.get(&mark).is_some_and(|mark| mark.pieces == 1);
+        let own_box = page
+            .fragments()
+            .filter(|_| is_alone && !run.vertical)
+            .find(|part| part.kind() == FragmentKind::Box && source(part.node()) == Some(mark));
+        let own_box =
+            own_box.and_then(|part| Some((page.computed(part.node())?, part.content_rect()?)));
+        // The part of the extra width that goes to the left.
+        let share = match &own_box {
+            Some((style, _)) if style.display != DisplayValue::Inline => align(style),
+            _ => 0.0,
+        };
+        let left = run.origin.0 - extra * share;
+        let right = left + run.advance + extra;
+        let fits = extra <= TOLERANCE
+            || own_box.is_some_and(|(style, content)| {
+                style.display == DisplayValue::InlineBlock
+                    && left >= content.x - TOLERANCE
+                    && right <= content.x + content.width + TOLERANCE
+            });
+
+        let first = run.glyphs.iter().position(|glyph| replaced(&glyph))?;
+        let count = run.glyphs.iter().filter(replaced).count();
+        run.glyphs.splice(first..first + count, new);
+        for glyph in run.glyphs.iter_mut().skip(first + self.digits().len()) {
+            glyph.text_range = shown.end..text.len();
         }
-        Some(Filled {
-            index,
-            text,
-            glyphs,
+        run.text = text;
+        run.origin.0 = left;
+        run.advance += extra;
+        if extra > 0.0 {
+            for line in &mut run.decorations {
+                line.x_start -= extra * share;
+                line.x_end += extra * (1.0 - share);
+            }
+        }
+        Some(fits)
+    }
+
+    /// The number in the font of `run`, in place of its `digits` and with
+    /// `spacing` between them. `None` when the font does not have them.
+    fn glyphs(
+        &self,
+        run: &PositionedGlyphRun<'_>,
+        digits: &Range<usize>,
+        spacing: f32,
+    ) -> Option<Vec<Glyph>> {
+        let at =
+            |start: usize| (run.glyphs.iter()).find(|glyph| glyph.text_range == (start..start + 1));
+        let (first, last) = (at(digits.start)?, at(digits.end - 1)?);
+        let font = skrifa::FontRef::from_index(run.font.data.as_bytes(), run.font.index).ok()?;
+        let coords: Vec<NormalizedCoord> = (run.normalized_coords.iter())
+            .map(|&bits| NormalizedCoord::from_bits(bits))
+            .collect();
+        let shape = |character: char| {
+            let id = font.charmap().map(character)?;
+            let metrics = font.glyph_metrics(Size::new(run.font_size), LocationRef::new(&coords));
+            // Raikiri shapes text in units of 1/64 px.
+            let advance = (metrics.advance_width(id)? * 64.0).round() / 64.0;
+            Some((id.to_u32(), advance))
+        };
+        // Raikiri puts half of the spacing on either side of a character. How
+        // much of it is left before and after the text depends on what is
+        // next to that.
+        let half = spacing / 2.0;
+        let before = first.x_offset;
+        let (id, advance) = shape(run.text[..digits.end].chars().next_back()?)?;
+        let after = if last.id == id {
+            last.advance - advance - if digits.len() > 1 { half } else { before }
+        } else {
+            0.0
+        };
+        // Upright digits in vertical text are all as high.
+        let upright = run.vertical && run.glyph_transform.is_none();
+        (self.digits().char_indices())
+            .map(|(at, digit)| {
+                let (id, advance) = shape(digit)?;
+                let mut glyph = first.clone();
+                glyph.id = id;
+                if !upright {
+                    let is_last = at + 1 == self.digits().len();
+                    glyph.x_offset = if at == 0 { before } else { half };
+                    glyph.advance = glyph.x_offset + advance + if is_last { after } else { half };
+                }
+                glyph.text_range = digits.start + at..digits.start + at + 1;
+                Some(glyph)
+            })
+            .collect()
+    }
+
+    /// What to report about the number, given what was `drawn`.
+    pub(crate) fn warnings(&self, drawn: Drawn) -> Vec<Warning> {
+        let mut warnings = Vec::new();
+        let mut add = |message: String, pages: BTreeSet<u32>| {
+            warnings.push(info::warning(WarningKind::PageTotal, message, pages));
+        };
+        for value in &self.unknown {
+            add(
+                format!("{ATTRIBUTE}=\"{value}\" is not a value fulgur can fill in"),
+                BTreeSet::new(),
+            );
+        }
+        if !drawn.counter.is_empty() {
+            add(
+                format!(
+                    "counter(pages) is not the number of pages outside page margin boxes: \
+                     put {ATTRIBUTE}=\"{VALUE}\" on the element to show that"
+                ),
+                drawn.counter,
+            );
+        }
+        let is_missing =
+            (self.marks.iter()).any(|(node, mark)| !mark.hidden && !drawn.shown.contains(node));
+        if is_missing || !drawn.kept.is_empty() {
+            add(
+                format!(
+                    "an element with {ATTRIBUTE}=\"{VALUE}\" does not show the number of \
+                     pages: its text must be visible and only digits, such as 00"
+                ),
+                drawn.kept,
+            );
+        }
+        if !drawn.tight.is_empty() {
+            add(
+                format!(
+                    "the number of pages, {}, is wider than the room for it: put more digits \
+                     in the element with {ATTRIBUTE}=\"{VALUE}\", or make it a wider inline \
+                     block",
+                    self.digits()
+                ),
+                drawn.tight,
+            );
+        }
+        warnings
+    }
+
+    /// The warning for a heading at `node` whose text has the stand-in instead
+    /// of the number. A label of the document's own is left alone.
+    pub(crate) fn heading_warning(
+        &self,
+        dom: DomView<'_>,
+        node: NodeId,
+        heading: &HeadingInfo,
+    ) -> Option<Warning> {
+        if !self.around.contains(&node) && !self.marked.contains_key(&node) {
+            return None;
+        }
+        let text = dom.text_content(node);
+        let is_same = (text.split_whitespace()).eq(heading.text.split_whitespace());
+        is_same.then(|| {
+            let message = format!(
+                "the text of the heading \"{}\" does not have the number of pages, in \
+                 bookmarks and in the render information",
+                heading.text
+            );
+            info::warning(WarningKind::PageTotal, message, [heading.page])
         })
     }
 }
 
-/// Whether the font places `filled` as it placed the placeholder: it can kern
-/// the digits of the total, or have another glyph for some of them. `None`
-/// when that cannot be told.
-fn shapes_alike(runs: &[PositionedGlyphRun<'_>], filled: &Filled) -> Option<bool> {
-    let run = &runs[filled.index];
-    // The text next to the run can kern with it.
-    let neighbour = |index: Option<usize>| {
-        index
-            .and_then(|index| runs.get(index))
-            .filter(|other| other.font.id == run.font.id)
-            .map_or("", |other| other.text)
-    };
-    let before = neighbour(filled.index.checked_sub(1));
-    let after = neighbour(filled.index.checked_add(1));
-    // Runs come in visual order, where the neighbours can be swapped.
-    if [before, run.text, after]
-        .iter()
-        .any(|text| has_right_to_left(text))
-    {
-        return None;
-    }
-    let font = harfrust::Font::new(run.font.data.to_arc(), run.font.index)?;
-    let font = font
-        .instance_builder()
-        .normalized_coords(
-            run.normalized_coords
-                .iter()
-                .map(|&bits| harfrust::font::NormalizedCoord::from_bits(bits)),
-        )
-        .build();
-    let font = harfrust::ShaperFont::new(&font);
-    let shape = |text: &str| {
-        let mut buffer = harfrust::Buffer::new();
-        buffer.push_str(&[before, text, after].concat());
-        buffer.guess_segment_properties();
-        harfrust::shape(&font, &mut buffer, harfrust::ShapeOptions::default()).ok()?;
-        Some(buffer)
-    };
-    let (placeholder, total) = (shape(run.text)?, shape(&filled.text)?);
-    let glyphs = |buffer: &harfrust::Buffer| -> Vec<_> {
-        buffer
-            .glyph_infos()
-            .iter()
-            .zip(buffer.glyph_positions())
-            .map(|(info, at)| {
-                let id = info.glyph_id;
-                ((info.cluster, at.x_advance, at.x_offset, at.y_offset), id)
-            })
-            .collect()
-    };
-    let (placeholder, total) = (glyphs(&placeholder), glyphs(&total));
-    let digits: HashSet<usize> = run
-        .text
-        .match_indices(PLACEHOLDER_DIGIT)
-        .map(|(at, _)| before.len() + at)
-        .collect();
-    let nominal = |at: usize| {
-        let digit = filled.text[at - before.len()..].chars().next()?;
-        font.nominal_glyph(u32::from(digit))
-    };
-    Some(
-        placeholder.len() == total.len()
-            && placeholder.iter().zip(&total).all(|(old, new)| {
-                let at = new.0.0 as usize;
-                old.0 == new.0
-                    && if digits.contains(&at) {
-                        nominal(at).is_some_and(|glyph| glyph.to_u32() == new.1)
-                    } else {
-                        old.1 == new.1
-                    }
-            }),
-    )
+/// The digits of `text`, when it has nothing else but a space on either side.
+fn digits(text: &str) -> Option<Range<usize>> {
+    let start = usize::from(text.starts_with(' '));
+    let end = text.len() - usize::from(text.ends_with(' '));
+    let digits = text.get(start..end)?;
+    let is_digits = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+    is_digits.then_some(start..end)
 }
 
-/// Whether `text` has a character of a script written from right to left, or
-/// a control that changes the direction.
-fn has_right_to_left(text: &str) -> bool {
-    text.chars().any(|character| {
-        matches!(character,
-            '\u{590}'..='\u{8ff}'
-            | '\u{200e}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{fb1d}'..='\u{fdff}'
-            | '\u{fe70}'..='\u{feff}'
-            | '\u{10800}'..='\u{10fff}'
-            | '\u{1e800}'..='\u{1efff}')
-    })
+/// The part of the free space of a line that `style` puts on the left.
+fn align(style: &ComputedValues) -> f32 {
+    let is_rtl = style.direction == Direction::Rtl;
+    match style.text_align {
+        TextAlign::Center | TextAlign::InternalCenter => 0.5,
+        TextAlign::Right => 1.0,
+        TextAlign::Left => 0.0,
+        TextAlign::End => f32::from(!is_rtl),
+        _ => f32::from(is_rtl),
+    }
 }
 
-/// Put `filled` into the runs it was made from.
-pub(crate) fn apply<'a>(runs: &mut [PositionedGlyphRun<'a>], filled: &'a [Filled]) {
-    for change in filled {
-        let run = &mut runs[change.index];
-        run.text = &change.text;
-        run.glyphs.clone_from(&change.glyphs);
-    }
+/// Whether the document does not show the element at `node`.
+fn is_hidden(page: &Page<'_>, dom: DomView<'_>, node: NodeId) -> bool {
+    let is_invisible =
+        (page.computed(node)).is_some_and(|style| style.visibility != Visibility::Visible);
+    is_invisible
+        || std::iter::successors(Some(node), |&node| dom.parent(node)).any(|node| {
+            (page.computed(node)).is_some_and(|style| style.display == DisplayValue::None)
+        })
 }

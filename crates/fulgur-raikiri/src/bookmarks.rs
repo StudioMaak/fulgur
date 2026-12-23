@@ -224,9 +224,9 @@ impl OutlineBuilder {
             .sort_by_key(|entry| (entry.source_order, entry.node));
     }
 
-    /// The placed headings in source order. `dom` is the document they are
-    /// from.
-    pub(super) fn headings(&mut self, dom: DomView<'_>) -> Vec<HeadingInfo> {
+    /// The placed headings with their elements, in source order. `dom` is the
+    /// document they are from.
+    pub(super) fn headings(&mut self, dom: DomView<'_>) -> Vec<(NodeId, HeadingInfo)> {
         self.sort();
         self.entries
             .iter()
@@ -238,7 +238,7 @@ impl OutlineBuilder {
                 info.page = entry.position.page + 1;
                 info.x = entry.position.x;
                 info.y = entry.position.y;
-                info
+                (entry.node, info)
             })
             .collect()
     }

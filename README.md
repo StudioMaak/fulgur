@@ -172,6 +172,30 @@ when rotating pages or merging deferred content during streaming because
 these operations require a binary PDF rewrite. Page breaks can differ between engines.
 Check the [CSS comparison](docs/css-support.md) before migrating documents.
 
+### Number of pages in the text
+
+Page margin boxes show the number of pages with `counter(pages)`. To show it in
+the text of the document, mark an element (Raikiri only, and not with
+`--stream`):
+
+```html
+<p>This report has <span data-fulgur-value="pages">00</span> pages.</p>
+```
+
+The number is known after layout, so fulgur draws it in place of the digits you
+put there, and nothing moves to make room:
+
+- Use as many digits as you expect, such as `00`. An empty element has room for
+  two.
+- To line the number up in a wider space, make the element an `inline-block`
+  with a width and a `text-align`, and put nothing else in it.
+- You get a warning when the number does not fit, or when the element does not
+  show it, for example because it has other text than digits.
+
+The number uses the default digits of the font. A bookmark or `string-set` made
+from the text still has the digits you put there; for bookmarks you get a
+warning.
+
 ## CLI Usage
 
 ```bash

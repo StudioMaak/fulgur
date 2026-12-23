@@ -1,7 +1,6 @@
 //! Collects the [`RenderInfo`] of a document while it is drawn.
 
 use crate::orientation::degrees;
-use crate::page_total;
 use crate::paint::{RootSpace, navigation::PageLink};
 use fulgur_core::Result;
 use fulgur_core::info::{
@@ -161,7 +160,11 @@ pub(crate) fn link(link: &PageLink, index: u32, target_page: Option<usize>) -> L
 }
 
 /// A warning of `kind` on `pages`, given by their numbers.
-fn warning(kind: WarningKind, message: String, pages: impl IntoIterator<Item = u32>) -> Warning {
+pub(crate) fn warning(
+    kind: WarningKind,
+    message: String,
+    pages: impl IntoIterator<Item = u32>,
+) -> Warning {
     let mut warning = Warning::default();
     warning.kind = kind;
     warning.message = message;
@@ -273,14 +276,6 @@ pub(crate) fn missing_targets(links: &[LinkInfo]) -> impl Iterator<Item = Warnin
         warning.url = Some(href.to_owned());
         warning
     })
-}
-
-pub(crate) fn unsettled_page_total() -> Warning {
-    warning(
-        WarningKind::PageTotalUnsettled,
-        page_total::UNSETTLED.into(),
-        [],
-    )
 }
 
 /// `info` as an attachment.

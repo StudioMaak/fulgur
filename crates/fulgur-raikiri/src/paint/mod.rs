@@ -27,11 +27,11 @@ mod transform;
 
 use crate::info;
 use crate::orientation::Rotations;
-use crate::page_total;
+use crate::page_total::{self, PageTotal};
 use crate::tagging::{Tags, Target};
 pub(crate) use canvas::RootSpace;
 use clip::{ClipMap, ClipStack};
-use fulgur_core::info::{LinkInfo, RenderInfo};
+use fulgur_core::info::{LinkInfo, RenderInfo, Warning};
 use fulgur_core::units::PX_TO_PT;
 use fulgur_core::{Error, Result};
 use krilla::annotation::Annotation;
@@ -54,6 +54,7 @@ use raikiri_html::{
 };
 use shape::{Edges, RoundedRect, Slice};
 use std::collections::HashMap;
+use std::rc::Rc;
 use surface::Surface;
 
 /// What to write besides the pages of a document.
@@ -61,8 +62,10 @@ use surface::Surface;
 pub(crate) struct PaintOptions {
     pub(crate) settings: krilla::SerializeSettings,
     pub(crate) outline: Option<krilla::outline::Outline>,
-    /// The number of pages to fill in where the document shows it.
-    pub(crate) page_total: Option<page_total::Fill>,
+    /// The number of pages, to draw where the document asks for it.
+    pub(crate) page_total: PageTotal,
+    /// The problems found before drawing that `info` does not have yet.
+    pub(crate) warnings: Vec<Warning>,
     /// The information to complete with what drawing finds out.
     pub(crate) info: Option<RenderInfo>,
     /// Attach the information to the PDF.
@@ -89,6 +92,7 @@ pub(crate) fn paint_document(
         settings,
         outline,
         page_total,
+        mut warnings,
         mut info,
         embed_info,
     } = options;
@@ -104,7 +108,8 @@ pub(crate) fn paint_document(
     // with: the document's `<base href>`, else its own URL.
     let base = document.base_url().unwrap_or(document_url);
     let mut painter = Painter::new(resources, settings, base.clone(), tags);
-    painter.fonts.page_total = page_total;
+    let page_total = Rc::new(page_total);
+    painter.fonts.page_total = Some(Rc::clone(&page_total));
     if info.is_some() {
         painter.links = Some(Vec::new());
         painter.fonts.missing = Some(Default::default());
@@ -135,7 +140,12 @@ pub(crate) fn paint_document(
         painter.page(&page, &margin_boxes(&page), &targets)?;
     }
     let rotations = painter.take_rotations();
+    warnings.extend(page_total.warnings(std::mem::take(&mut painter.fonts.total_drawn)));
+    for warning in &warnings {
+        log::warn!("{}", warning.message);
+    }
     if let Some(info) = &mut info {
+        info.warnings.append(&mut warnings);
         info.links = painter.links.take().unwrap_or_default();
         let missing = painter.fonts.missing.take().unwrap_or_default();
         info.warnings
@@ -309,9 +319,9 @@ impl<'a> Painter<'a> {
         margin_boxes: &[MarginBox],
         targets: &LinkTargets<'_>,
     ) -> Result<Vec<PageLink>> {
-        let mut runs = page.text_runs();
-        let filled = self.fonts.fill_page_total(&runs, Some);
-        page_total::apply(&mut runs, &filled);
+        self.fonts.page = page.index() + 1;
+        let total = self.fonts.page_total.clone();
+        let runs = self.fonts.text_runs(page, total.as_deref(), Some);
         self.page_with_runs(page, margin_boxes, targets, &runs)
     }
 
@@ -1525,7 +1535,7 @@ pub(crate) fn fill(color: CssColor) -> Fill {
 /// that uses it shares the same PDF font object.
 ///
 /// It also holds what else drawing text needs across pages: the raster budget
-/// of the document's blurred text shadows, the page total to fill in, and the
+/// of the document's blurred text shadows, the number of pages, and the
 /// characters without a glyph.
 #[derive(Default)]
 struct FontCache {
@@ -1534,7 +1544,8 @@ struct FontCache {
     instances: PdfFonts,
     fonts: HashMap<FontKey, Option<krilla::text::Font>>,
     shadows: shadow::Budget,
-    page_total: Option<page_total::Fill>,
+    page_total: Option<Rc<PageTotal>>,
+    total_drawn: page_total::Drawn,
     /// The number of the page being drawn.
     page: u32,
     /// The characters without a glyph so far, when they are asked for.
@@ -1560,17 +1571,18 @@ impl FontCache {
         }
     }
 
-    /// The runs that show the page total, with the total filled in. `source`
-    /// maps a node of `runs` to the document's.
-    fn fill_page_total(
-        &self,
-        runs: &[PositionedGlyphRun<'_>],
+    /// The text of `page` with the number of pages of `total`, which outlives
+    /// it. `source` maps a node of the page to the document's.
+    fn text_runs<'a>(
+        &mut self,
+        page: &Page<'a>,
+        total: Option<&'a PageTotal>,
         source: impl Fn(NodeId) -> Option<NodeId>,
-    ) -> Vec<page_total::Filled> {
-        self.page_total
-            .as_ref()
-            .and_then(|total| total.fill(runs, source))
-            .unwrap_or_default()
+    ) -> Vec<PositionedGlyphRun<'a>> {
+        match total {
+            Some(total) => total.text_runs(page, source, self.page, &mut self.total_drawn),
+            None => page.text_runs(),
+        }
     }
 
     fn font(&mut self, run: &PositionedGlyphRun<'_>) -> Option<krilla::text::Font> {
