@@ -2,6 +2,189 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.45.0] - 2026-12-21
+
+<!-- release-notes:auto:begin -->
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+### Bug Fixes
+* fix(gcpm): bound margin-box layout work and cache retention by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1066
+### Other Changes
+* chore: release v0.44.0 by @fulgur-release-bot[bot] in https://github.com/fulgur-rs/fulgur/pull/1048
+* perf(raikiri): project table lines directly with per-chunk fallback by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1052
+* ci: verify Raikiri CLI distributions outside the regular PR matrix by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1054
+* build(release): enable Raikiri in the shared npm and GitHub CLI binaries by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1055
+* build(release): strip symbols from distributed CLI binaries by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1056
+* perf(fonts): reuse the backends’ WOFF2 decoder for bundled fonts by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1057
+* feat(cli): stream HTML files through the Raikiri backend by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1059
+* perf(raikiri): draw compatible script runs as one PDF text object by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1062
+* perf(raikiri): use 0.0.17 for table pagination and streaming by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1067
+* perf(raikiri): reuse validated text assignments when painting pages by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1070
+
+
+**Full Changelog**: https://github.com/fulgur-rs/fulgur/compare/v0.44.0...v0.45.0
+<!-- release-notes:auto:end -->
+
+## [0.44.0] - 2026-12-20
+
+<!-- release-notes:auto:begin -->
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+### Other Changes
+* chore: release v0.43.0 by @fulgur-release-bot[bot] in https://github.com/fulgur-rs/fulgur/pull/1046
+* build(deps): share skrifa 0.48 across both backends and fulgur-dev by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1047
+* build(deps): align Fulgur with Raikiri 0.0.15 and Skrifa 0.50 by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1049
+* build(deps): update Raikiri to 0.0.16 for Shodo 0.0.54 by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1051
+
+
+**Full Changelog**: https://github.com/fulgur-rs/fulgur/compare/v0.43.0...v0.44.0
+<!-- release-notes:auto:end -->
+
+## [0.43.0] - 2026-12-19
+
+<!-- release-notes:auto:begin -->
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+### Other Changes
+* fix(pyfulgur): require Python 3.11 and test source builds on 3.11 and 3.15 by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1043
+* fix(ruby): bump ext magnus to 0.9 so the gem builds on Ruby 4.0 by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1028
+* fix(release): look up the shared version tag for git-only bindings by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1044
+
+
+**Full Changelog**: https://github.com/fulgur-rs/fulgur/compare/v0.42.0...v0.43.0
+<!-- release-notes:auto:end -->
+
+## [0.42.0] - 2026-12-19
+
+<!-- release-notes:auto:begin -->
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+### Bug Fixes
+* fix(release): install fontconfig headers before publishing by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/943
+### Other Changes
+* ストリーミングPDF出力で大きな表のページを逐次描画する by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/992
+* Reuse uniform table pages in streaming PDF output by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/993
+* Shape fixed table cells by column in streaming PDF output by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1014
+* perf(raikiri): preserve script boundaries in fixed-table page reuse by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1017
+* perf(raikiri): reuse fixed table ranges with wrapped cells by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1019
+* perf(raikiri): overlap page shaping with painting and reuse repeating row heights by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1021
+* perf(raikiri): paginate nonperiodic fixed rows from shaped cell lines by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1022
+* perf(raikiri): derive variable row heights from shaped lines and overlap batches by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1025
+* perf(raikiri): paginate eligible fixed tables before scanning for exceptions by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1027
+* feat(raikiri): reuse fonts across renders and share PDF instances with SVG by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1029
+* Add opt-in Raikiri selection to the Rust API and CLI (FULGUR-19) by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1033
+* Paint page-margin text decorations in Raikiri (FULGUR-30) by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1034
+* Honor landscape on CSS paper sizes before pagination (FULGUR-31) by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1035
+* Keep wide CSS paper sizes in landscape in Blitz (FULGUR-31) by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1036
+* Render graphics without system or bundled fonts in Raikiri (FULGUR-34) by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1037
+* Honor CSS gradient transition hints in Raikiri PDFs (FULGUR-32) by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1038
+* feat(raikiri): honor PDF serialization settings (FULGUR-33) by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1039
+* ci: require team approval for changelog changes and retire the release approval workflow by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/1040
+
+
+**Full Changelog**: https://github.com/fulgur-rs/fulgur/compare/v0.41.0...v0.42.0
+<!-- release-notes:auto:end -->
+
+## [0.41.0] - 2026-11-01
+
+<!-- release-notes:auto:begin -->
+<!-- Release notes generated using configuration in .github/release.yml at main -->
+
+### Security
+* harden(config): reject non-finite/negative/collapsing page size and margin by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/687
+* harden(asset): cap unbounded CSS/image asset registration by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/688
+* harden(examples): scope wasm-demo HTTP server to examples/, not repo root by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/696
+* harden(asset): cap unbounded raw font-byte registration by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/697
+* fix(asset): stop echoing caller-supplied image keys in rejection messages by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/785
+### Features
+* feat(pagination): repeat table headers by @vsevolod in https://github.com/fulgur-rs/fulgur/pull/710
+* feat(raikiri): add the unpublished Raikiri DocumentLayout backend and dev CLI selection by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/809
+* feat(raikiri): draw Raikiri pages into PDF with Krilla by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/810
+* feat(raikiri): apply Config page settings and load stylesheets next to the input by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/813
+* feat(raikiri): draw rounded corners, gradients, overflow clips, and border styles by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/814
+* feat(dev): connect backend config, assets, and PDF metadata by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/818
+* feat(raikiri): add PDF links and bookmark outlines by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/819
+* feat(raikiri): paint pages in event order with group opacity by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/821
+* feat(raikiri): render PDF text decorations with per-line paint order by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/825
+* feat(raikiri): preserve group opacity for generated text and ellipses by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/827
+* feat(raikiri): render elliptical corners in PDF output by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/826
+* feat: render inline SVG in Raikiri PDF output by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/831
+* feat(raikiri): paint prepared PNG list markers in PDF by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/840
+* feat(raikiri): use shared paragraph column balancing by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/845
+* feat(raikiri): integrate constrained multicol wrappers into PDF by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/846
+* feat(raikiri): paint multicol column rules by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/847
+* feat(raikiri): render full-width multicol spanners across pages by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/848
+* feat(raikiri): paint page-margin boxes from Raikiri's layout by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/850
+* feat(raikiri): accept HTML strings with an optional base directory by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/853
+* feat(raikiri): draw running elements in page-margin boxes by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/851
+* feat(raikiri): bookmark-state and counter/string bookmark labels by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/857
+* feat(raikiri): paint text shadows by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/859
+* feat(raikiri): tagged PDF and PDF/UA output by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/856
+* feat(fulgur-raikiri): stream pages into the PDF as they are laid out by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/860
+* feat(raikiri): paint box-shadow in the Raikiri backend by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/865
+* feat(raikiri): paint inline element opacity groups by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/866
+* feat(raikiri): paint transformed boxes and text through paint-order transforms by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/868
+* feat(raikiri): paint border-image by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/867
+* feat(raikiri): draw ::before and ::after content: url() images by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/872
+* feat(raikiri): paint the root/body background as the canvas background by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/870
+* feat(wpt): measure the Raikiri backend in fulgur-wpt by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/896
+* feat(raikiri): accept TTC/OTC collections as bundled fonts by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/911
+* feat(raikiri): place canvas images in the root box and move the page by the root transform by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/912
+* feat(raikiri): draw SVG pictures as vector scenes by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/914
+* feat(vrt): compare the Raikiri backend with the Blitz goldens by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/923
+* feat(vrt): generate Chromium goldens and compare both engines against them by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/924
+* feat(raikiri): depend on the crates.io raikiri crates and publish fulgur-raikiri by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/942
+### Bug Fixes
+* fix(gradient): harden stop resolution against non-finite geometry by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/684
+* fix: bump workspace MSRV to 1.89.0 to match dependency floor by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/701
+* fix(pagination): drop phantom header pages from trailing forced breaks by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/728
+* fix(pagination): address review findings on repeating table headers by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/721
+* fix(pagination): split nested inline-root paragraphs at line boundaries by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/741
+* fix(ci): stop rust-cache from corrupting the wpt checkout via target/wpt by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/761
+* fix(gcpm): specificity-aware, document-order-consistent GCPM selector cascade by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/768
+* fix(convert): convert colors to sRGB before reading components by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/772
+* fix(config): support the full CSS page-size keyword set by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/773
+* fix(security): pin release-plz manual recovery to default branch by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/803
+* fix: preserve padded multicol geometry in Raikiri PDFs by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/843
+* fix(raikiri): connect fixed-height multicol wrappers by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/844
+* fix(raikiri): paint percentage padding from the layout's content box by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/854
+* fix(raikiri): honor @page size: auto and orientation-only sizes by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/855
+* fix(blitz): require a document language for PDF/UA output by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/861
+* fix(raikiri): place link annotations and bookmarks where content is painted by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/885
+* fix(svg): stop usvg from reading local files for SVG image hrefs by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/887
+* fix(raikiri): paint split inline boxes, rotate pages and blank display:none roots by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/891
+* fix(inspect): bound decompression via lopdf 0.45 limits by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/892
+* fix(fulgur-raikiri): return a paint error instead of panicking in the Krilla surface drop by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/918
+* fix(fulgur-raikiri): tile gradient background layers by their size, position and repeat by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/932
+* fix(fulgur-raikiri): default unstyled text and margin boxes to sans-serif like blitz by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/933
+* fix(gcpm)!: resolve margin-box counters in the page context by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/934
+* fix(examples): make the pinned fontconfig independent of the working directory and host fonts by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/936
+### Documentation
+* docs(examples): write the header-footer footer without mixing element() by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/871
+* docs(css-support): add a Blitz vs Raikiri feature parity table by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/937
+* docs(css-support): mark Raikiri pagination as supported now that border widths snap by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/941
+### Other Changes
+* Crop inset PDF ellipses and intersect diagonal corners by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/829
+* Use resolved Raikiri overflow clips across page cuts by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/832
+* Paint standalone Raikiri list markers in PDFs by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/833
+* Connect HTML table defaults to Raikiri PDFs by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/834
+* Connect corrected paged table cell coordinates to PDF by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/836
+* Connect Raikiri table header repetition to PDF painting by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/837
+* Paint ordinary PNG and JPEG images in Raikiri PDFs by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/838
+* Paint Raikiri before/after inline backgrounds and borders by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/841
+* Render multicolumn placements with producer clipping events by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/842
+* Raikiri backend: serve bundled images and draw url() backgrounds by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/858
+* fulgur-raikiri: tag generated content in content-list order and keep legacy content images with their transforms by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/894
+* fulgur-raikiri: tag generated content by its alternative text by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/895
+* Bound the VRT job and its apt step with timeouts by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/926
+* Snap border widths to whole CSS pixels in the Raikiri backend by @mitsuru in https://github.com/fulgur-rs/fulgur/pull/940
+
+## New Contributors
+* @vsevolod made their first contribution in https://github.com/fulgur-rs/fulgur/pull/710
+
+**Full Changelog**: https://github.com/fulgur-rs/fulgur/compare/v0.40.0...v0.41.0
+<!-- release-notes:auto:end -->
+
 ## [0.40.0] - 2026-07-28
 
 <!-- release-notes:auto:begin -->

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fulgur", "crates/fulgur-cli", "crates/fulgur-ruby", "crates/fulgur-vrt", "crates/fulgur-wasm", "crates/fulgur-wpt", "crates/pyfulgur"]
+members = ["crates/fulgur", "crates/fulgur-blitz", "crates/fulgur-core", "crates/fulgur-cli", "crates/fulgur-ruby", "crates/fulgur-vrt", "crates/fulgur-wasm", "crates/fulgur-wpt", "crates/pyfulgur", "crates/fulgur-raikiri", "crates/fulgur-dev"]
 
 [workspace.package]
 edition = "2024"
@@ -8,3 +8,7 @@ rust-version = "1.89.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/fulgur-rs/fulgur"
 homepage = "https://github.com/fulgur-rs/fulgur"
+
+[workspace.dependencies]
+# Keep both backends and the development CLI on the same skrifa as Raikiri and Shodo.
+skrifa = "0.50"

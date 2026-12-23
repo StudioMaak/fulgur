@@ -4,6 +4,36 @@ One-time configuration for publishing pyfulgur (PyPI) and fulgur (RubyGems) via
 OIDC Trusted Publishing, plus Fulgur's versioning policy and day-to-day release
 procedure.
 
+## Checking a Raikiri distribution candidate
+
+Each release target builds the CLI once with `--features raikiri`. Its
+GitHub Release archive and npm package contain the same binary. Blitz
+remains the default engine. Both the release job and the distribution
+check set `CARGO_PROFILE_RELEASE_STRIP=symbols` to reduce the download
+size. For symbolized backtraces, rebuild the tag locally with
+`cargo build --locked --release -p fulgur-cli --features raikiri` without
+that environment variable.
+
+Before shipping a candidate, run **Raikiri distribution check** from
+Actions on the candidate branch and verify the run's commit SHA. To check the
+current main branch, run
+
+```bash
+gh workflow run raikiri-distribution.yml --ref main
+```
+
+The check reads the build matrix from `release.yml`. Each target builds the
+release CLI with `--features raikiri`, extracts a local archive and installs
+the packed npm launcher and matching platform package offline. The musl
+check runs the launcher in Alpine. On Linux x64 GNU the default output must
+also match a CLI built without Raikiri. Check that all targets pass before
+publishing. The check is read-only and publishes nothing.
+
+Only changes to this workflow or its two smoke scripts automatically run
+the matrix on a PR. For changes to the release pipeline, dependencies, or
+the CLI, use the manual run when preparing a distribution candidate. The
+regular Raikiri workflow continues to test the backend on Linux.
+
 ## Versioning policy (ZeroVer)
 
 Fulgur follows [ZeroVer](https://0ver.org) while on the `0.x` line. See
@@ -71,7 +101,8 @@ OIDC token を取得し、`release-plz release` 経由で crates.io に publish 
 (`CARGO_REGISTRY_TOKEN`) を secrets に持つ必要はない。この job は
 `environment: crates-io`（required reviewers 付き＝リリース実行承認 ②、後述）で走る。
 
-各 crate (`fulgur`, `fulgur-cli`) で Trusted Publisher を登録する:
+公開 crate (`fulgur`, `fulgur-cli`, `fulgur-core`, `fulgur-blitz`) それぞれで Trusted
+Publisher を登録する:
 
 1. <https://crates.io/> にログイン (crate owner アカウント)
 2. 各 crate の Settings → "Trusted Publishing" タブを開く
@@ -81,7 +112,7 @@ OIDC token を取得し、`release-plz release` 経由で crates.io に publish 
    - Repository name: `fulgur`
    - Workflow filename: `release-plz.yml`
    - Environment: `crates-io`
-4. `fulgur-cli` も同様に登録
+4. `fulgur-cli`、`fulgur-core`、`fulgur-blitz` も同様に登録
 
 > 移行メモ (`release` → `crates-io`, ゼロダウンタイム): 既存 TP は `Environment:
 > release` のまま。**この env 変更が `main` に出る前に** `crates-io` の TP を**追加**する
@@ -90,9 +121,44 @@ OIDC token を取得し、`release-plz release` 経由で crates.io に publish 
 > 通るのを確認してから、古い `release` の TP を削除する。crates.io は crate ごとに複数 TP を
 > 持てるので無停止で移行できる。
 
-新規 crate の場合は先に <https://crates.io/settings/tokens> 的に
-"Pending Trusted Publisher" で名前を予約してから初回 publish で
-OIDC 経由の採用が確定する。
+### 新規 crate の初回 publish
+
+crates.io の Trusted Publisher は **既に存在する crate にしか登録できない**
+([RFC 3691](https://rust-lang.github.io/rfcs/3691-trusted-publishing-cratesio.html):
+"A Trusted Publisher Configuration can only be created after an initial manual
+publishing of a crate.")。PyPI の pending publisher に相当する事前登録はないため、
+新しい公開 crate を workspace に追加したときは、その変更を `main` に merge する **前に**
+次の手順で初回 publish と TP 登録を済ませる。順序を誤ると次回の `release-plz release`
+がその crate の publish で失敗する。
+
+1. <https://crates.io/settings/tokens> で API token を作成する。
+   - Scopes: `publish-new` のみ
+   - Crates: 新しい crate 名だけに限定
+   - Expiration: 1 日など短く
+2. token を credentials ファイルに保存しないよう、`cargo login` は使わずシェル内の
+   環境変数で渡す:
+
+   ```bash
+   read -rs CARGO_REGISTRY_TOKEN && export CARGO_REGISTRY_TOKEN
+   ```
+
+3. 新 crate を追加する PR のブランチ (差分なし、origin と一致) から、依存される側から順に
+   publish する。既に公開済みの crate (`fulgur`, `fulgur-cli` 等) は publish しない:
+
+   ```bash
+   cargo publish -p <crate> --dry-run
+   cargo publish -p <crate>
+   ```
+
+   `cargo publish` は index への反映を待ってから終了するので、依存する crate を続けて
+   publish してよい。crates.io の版は削除できない (yank のみ) が、次回リリースで minor が
+   上がるため、PR がレビューで変わっても実害はない。
+4. 上記の手順で各 crate に Trusted Publisher を登録する。
+5. `unset CARGO_REGISTRY_TOKEN` し、crates.io で token を revoke する。
+6. 新 crate を `release-plz.toml` に `version_group = "core"` / `publish = true` で
+   追加した PR を merge する。
+
+`fulgur-core` / `fulgur-blitz` (fulgur-hgro) はこの手順で追加した (fulgur-vsnz)。
 
 登録完了後、旧 secret `CARGO_REGISTRY_TOKEN` は不要なので Settings →
 Secrets and variables → Actions から削除してよい。
@@ -160,8 +226,8 @@ OIDC claim (repo + workflow + environment) で自動照合されるため、`rol
 - `rubygems` — RubyGems Trusted Publisher の OIDC subject claim スコープ
 
 The release has **two** approval gates (see [Approval model](#approval-model)):
-① reviewing the release *contents* on the Release PR (`release-pr-approval`
-status check), and ② authorizing the *execution* via the `crates-io` environment.
+① the release team reviews the *contents* on the Release PR and
+② a maintainer authorizes *execution* via the `crates-io` environment.
 Only `crates-io` carries `Required reviewers`; the rest are OIDC subject-claim
 scopes only.
 
@@ -187,32 +253,33 @@ The release has **two** independent human gates:
 
 - **① Content review** — a maintainer approving the release-plz **Release PR**.
   This says "the release *contents* are correct" (version bumps, CHANGELOG).
-  Enforced by the `release-pr-approval` required status check (below); a Release
-  PR cannot merge without it.
+  The `main` ruleset requires one approval from `@fulgur-rs/release-maintainers`
+  for changes to the root `CHANGELOG.md`.
 - **② Release execution** — a maintainer approving the `crates-io` **environment**
   deployment. This says "actually publish this now." It pauses `release-plz.yml`'s
   `release` job before crates.io publish + `vX.Y.Z` tag creation. Because the tag
   cascades to `release.yml` (GitHub Release → npm / PyPI / RubyGems), approving ②
   authorizes the **whole** release. Exactly one ② prompt per release.
 
-Why ① is a status check and not native "required reviews": native branch
-required-reviews apply to *every* PR into `main`, which would block a solo
-maintainer's own feature PRs (no self-approval). Instead a custom
-`release-pr-approval` commit status (reported by
-`.github/workflows/release-pr-approval-gate.yml`) is used — `success` immediately
-for ordinary PRs, and for `release-plz-*` PRs only once a non-author
-OWNER/MEMBER/COLLABORATOR has an APPROVED review on the current head commit.
-Making that status a **required status check** in the `main` ruleset hard-blocks
-an unapproved Release PR from merging.
+Keep the general approval count at zero so a solo maintainer can merge
+ordinary feature PRs. The [CODEOWNERS](../.github/CODEOWNERS) entry requests
+the team review. The file-specific **Required reviewers** rule enforces it,
+including for manual changelog edits. Team members need write access through
+the team, and authors cannot approve their own changes. Have the release bot
+open the PR when the team has a single maintainer.
+
+The release bot opens the PR before it pushes the changelog. The required
+`Release scripts (pytest)` job checks that `release-plz-*` PRs add lines to
+the root changelog. If synchronization fails, repair the release PR before
+merging. Changes to the diff dismiss stale approvals.
 
 Why ② doesn't pause ordinary merges: `release-plz.yml`'s `release` job (which
 carries the `crates-io` env) is reachable on every push to `main`, and an
 environment gate would otherwise pause *every* merge. A `check-releases` job
-detects whether the push is an actual release (`workflow_dispatch`, a
+detects whether the push is an actual release (a manual `repository_dispatch`, a
 `release-plz-<date>` merge commit, or any `chore: release …` commit in the push)
 and the `release` job is `if:`-gated on it, so ② prompts on real releases only.
-`workflow_dispatch` on `release-plz.yml` is a manual escape hatch (still gated
-by ②).
+The manual event is pinned to the default-branch workflow revision.
 
 Release flow:
 
@@ -244,14 +311,37 @@ rejected before any registry credential is requested. The OIDC claim scope
 (repo + workflow + environment) is independent of reviewer settings and is not
 what enforces this.
 
+### Migrating the release review rule
+
+1. **Pause all release PR merges** before changing required checks. Keep the
+   pause in place through the post-migration verification below. The file
+   rule alone cannot stop a release PR awaiting changelog synchronization.
+2. Add the file-specific team approval and the GitHub Actions check
+   `Release scripts (pytest)` to the `main` ruleset. Keep the general approval
+   count at zero. Verify that the team has write access.
+3. Inspect every open release PR at its current head. In the PR files API,
+   require `filename == "CHANGELOG.md"`, `status == "modified"` and
+   `additions > 0`. Older successful checks may predate this validation.
+   Confirm that the new check passes on the migration PR.
+4. While release merges are paused, remove `release-pr-approval` from the
+   required checks and merge the workflow removal. Otherwise GitHub will
+   wait for a status that no workflow reports.
+5. Verify the effective rules on `main`. On a new or refreshed release PR,
+   confirm the changelog step runs, rejects a missing entry and passes
+   after synchronization. Verify that team approval is still required.
+   Recheck step 3 for PRs opened or updated during the pause. Resume
+   release merges only after all checks above are confirmed.
+
 ### Security controls (partly GitHub settings, not code)
 
 The two approval gates plus a tag ruleset together authorize every publish path.
 Several live in repo **settings**, not code — verify each (Settings →
 Environments / Rules) and re-check after edits:
 
-1. **`release-pr-approval` is a required status check** (① content review) in the
-   `main` branch ruleset. Without it, a Release PR can merge unapproved.
+1. **Content review (①)** in the `main` ruleset requires one approval from
+   `release-maintainers` for `/CHANGELOG.md` and dismisses stale approvals.
+   Keep the pattern and team in sync with CODEOWNERS. Require the GitHub
+   Actions check `Release scripts (pytest)` to catch a missing changelog.
 2. **`crates-io` environment has required reviewers** (② release execution).
    Without them, the `release` job publishes crates.io + creates the tag (and thus
    the whole cascade) with no execution approval.
@@ -366,10 +456,11 @@ Actions タブで `release-python.yml` / `release-ruby.yml` が自動的に `rel
 ### Normal release (minor bump)
 
 1. release-plz opens (or updates) a `release-plz-*` **Release PR** automatically
-   on pushes to `main` that warrant a release — there is no manual trigger.
+   on pushes to `main` that warrant a release. Use the recovery dispatch below
+   only when the push was not recognized as a release.
 2. Inspect the Release PR (CHANGELOG diff, `Cargo.toml` / aux version bumps).
-3. **① Approve** the Release PR — this satisfies the `release-pr-approval` required
-   status check (content review) — and merge it.
+3. **① Approve** the Release PR as a member of `release-maintainers` after
+   the changelog sync, then merge it once the required checks pass.
 4. On merge, `check-releases` detects the release and `release-plz.yml`'s `release`
    job pauses on the `crates-io` environment. **② Approve the deployment** in the
    Actions UI → crates.io publish + `vX.Y.Z` tag creation (App token). (Ordinary,
@@ -382,6 +473,21 @@ Actions タブで `release-python.yml` / `release-ruby.yml` が自動的に `rel
 
 Two approvals per release: ① the Release PR, then ② the `crates-io` deployment
 (see [Approval model](#approval-model)).
+
+### Recovery when a release is not detected
+
+If a Release PR was squash-merged with an edited subject and the push was not
+recognized as a release, a maintainer can dispatch the trusted default-branch
+workflow with:
+
+```bash
+gh api --method POST repos/fulgur-rs/fulgur/dispatches \
+  -f event_type=release-plz-manual
+```
+
+The release still pauses for approval in the `crates-io` environment. This
+event runs the default-branch workflow revision and does not accept a branch
+ref from the dispatcher.
 
 ### Previewing release notes
 

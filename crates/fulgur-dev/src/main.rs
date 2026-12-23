@@ -1,0 +1,216 @@
+//! Development CLI for selecting independently implemented Fulgur backends.
+
+use clap::{Parser, Subcommand, ValueEnum};
+use fulgur_core::{Error, Result};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+mod blitz;
+mod options;
+// The unpublished CLI uses the same descriptor guard as the packaged CLI.
+#[cfg(unix)]
+#[path = "../../fulgur-cli/src/stdout.rs"]
+mod stdout;
+
+#[derive(Parser)]
+#[command(
+    name = "fulgur-dev",
+    about = "Development CLI for Fulgur layout backends"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Render an HTML file to PDF using the selected backend.
+    Render {
+        /// Input HTML file.
+        #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
+        input: Option<PathBuf>,
+        /// Read HTML from standard input.
+        #[arg(long, conflicts_with = "stream")]
+        stdin: bool,
+        /// JSON template data from a file or - for standard input.
+        #[arg(short, long, conflicts_with = "stream")]
+        data: Option<PathBuf>,
+        /// Output PDF file or - for standard output.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Layout backend.
+        #[arg(long, value_enum, default_value = "blitz")]
+        engine: EngineChoice,
+        /// Paint each page as soon as it is laid out, while the input is
+        /// still being read (Raikiri only).
+        #[arg(long)]
+        stream: bool,
+        /// How SVG pictures whose element declares no
+        /// `--raikiri-svg-rendering` are drawn (Raikiri only).
+        #[arg(long, value_enum)]
+        svg_rendering: Option<SvgRenderingChoice>,
+        /// Device pixels per CSS pixel of SVG drawn as pixels (Raikiri only).
+        #[arg(long)]
+        svg_raster_scale: Option<f32>,
+        #[command(flatten)]
+        args: options::RenderArgs,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum EngineChoice {
+    Blitz,
+    Raikiri,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SvgRenderingChoice {
+    Vector,
+    Raster,
+}
+
+impl From<SvgRenderingChoice> for fulgur_raikiri::SvgRendering {
+    fn from(choice: SvgRenderingChoice) -> Self {
+        match choice {
+            SvgRenderingChoice::Vector => Self::Vector,
+            SvgRenderingChoice::Raster => Self::Raster,
+        }
+    }
+}
+
+fn read_text(path: Option<&Path>) -> Result<String> {
+    if let Some(path) = path {
+        return Ok(std::fs::read_to_string(path)?);
+    }
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn expand_input(input: Option<&Path>, data: Option<&Path>) -> Result<(String, PathBuf)> {
+    // Keep relative assets next to the input path even when it is a symlink.
+    let base = match input
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        Some(parent) => parent.canonicalize()?,
+        None => std::env::current_dir()?,
+    };
+    let mut html = read_text(input)?;
+    if let Some(path) = data {
+        let json = read_text((path != Path::new("-")).then_some(path))?;
+        let values = serde_json::from_str(&json)
+            .map_err(|e| Error::Template(format!("invalid JSON: {e}")))?;
+        let name = input
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .unwrap_or("template.html");
+        html = fulgur_blitz::template::render_template(name, &html, &values)?;
+    }
+    Ok((html, base))
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Commands::Render {
+            input,
+            stdin,
+            data,
+            output,
+            engine,
+            stream,
+            svg_rendering,
+            svg_raster_scale,
+            args,
+        } => {
+            if stdin && data.as_deref() == Some(Path::new("-")) {
+                return Err(Error::Other("--stdin and --data - both read stdin".into()));
+            }
+            let config = args.config();
+            config.validate()?;
+            let assets = args.assets()?;
+            let system_fonts = args.system_fonts();
+            if engine == EngineChoice::Blitz
+                && (svg_rendering.is_some() || svg_raster_scale.is_some())
+            {
+                return Err(Error::Other(
+                    "--svg-rendering and --svg-raster-scale require --engine raikiri".into(),
+                ));
+            }
+            if let Some(scale) = svg_raster_scale
+                && !(scale.is_finite() && scale > 0.0)
+            {
+                return Err(Error::Other(
+                    "--svg-raster-scale must be a number greater than zero".into(),
+                ));
+            }
+            let defaults = fulgur_raikiri::RenderOptions::default();
+            let options = fulgur_raikiri::RenderOptions {
+                assets: Some(&assets),
+                system_fonts,
+                svg_rendering: svg_rendering.map_or(defaults.svg_rendering, Into::into),
+                svg_raster_scale: svg_raster_scale.unwrap_or(defaults.svg_raster_scale),
+            };
+            let to_stdout = output == Path::new("-");
+            #[cfg(unix)]
+            let guard = if to_stdout {
+                Some(
+                    stdout::StdoutIsolator::install()
+                        .ok_or_else(|| Error::Other("cannot isolate PDF output".into()))?,
+                )
+            } else {
+                None
+            };
+            let bytes = match (engine, input.as_deref(), data.as_deref()) {
+                (EngineChoice::Blitz, _, _) if stream => {
+                    return Err(Error::Other("--stream requires --engine raikiri".into()));
+                }
+                (EngineChoice::Raikiri, Some(path), None) if stream => {
+                    fulgur_raikiri::render_streaming(path, &config, &options)
+                }
+                (EngineChoice::Blitz, Some(path), None) => {
+                    blitz::render(path, &config, Some(&assets), system_fonts)
+                }
+                (EngineChoice::Raikiri, Some(path), None) => {
+                    fulgur_raikiri::render_with_options(path, &config, &options)
+                }
+                (engine, input, data) => {
+                    let (html, base) = expand_input(input, data)?;
+                    match engine {
+                        EngineChoice::Blitz => {
+                            blitz::render_html(&html, &base, &config, Some(&assets), system_fonts)
+                        }
+                        EngineChoice::Raikiri => fulgur_raikiri::render_html_with_options(
+                            &html,
+                            Some(&base),
+                            &config,
+                            &options,
+                        ),
+                    }
+                }
+            }?;
+            #[cfg(unix)]
+            if let Some(guard) = guard {
+                return Ok(guard.write_all(&bytes)?);
+            }
+            #[cfg(not(unix))]
+            if to_stdout {
+                use std::io::Write;
+                return Ok(std::io::stdout().write_all(&bytes)?);
+            }
+            std::fs::write(output, bytes)?;
+            Ok(())
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}

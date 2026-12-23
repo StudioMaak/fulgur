@@ -2,21 +2,23 @@
 
 Python bindings for [fulgur](https://github.com/fulgur-rs/fulgur) — an offline, deterministic HTML/CSS to PDF conversion library written in Rust.
 
-## Status
-
-**Alpha (v0.0.2).** Core `Engine` / `AssetBundle` / `PageSize` / `Margin` / `render_html` API is available. Batch rendering, sandboxing, and template engine wiring are planned for later releases.
-
 ## Install
 
-> **Note:** v0.0.2 is an early alpha. Pre-built wheels are not yet published to PyPI; install from source for now.
+pyfulgur requires Python 3.11 or later. We follow the
+[CPython support schedule](https://devguide.python.org/versions/) and
+test source builds on the oldest supported and latest stable versions.
 
 ```bash
-# From a checkout of the fulgur repository
-pip install maturin
-maturin develop --release -m crates/pyfulgur/Cargo.toml
+python -m pip install pyfulgur
 ```
 
-Pre-built wheels for manylinux / macOS / Windows will be published in a later release.
+To build from a checkout, run these commands in a virtual environment
+at the repository root.
+
+```bash
+python -m pip install maturin
+maturin develop --release -m crates/pyfulgur/Cargo.toml
+```
 
 ## Quick start
 
@@ -53,7 +55,7 @@ engine.render_html_to_file("<h1>Hi</h1>", "out.pdf")
 - `Engine.render_html(html: str) -> bytes` — render to PDF bytes (releases the GIL)
 - `Engine.render_html_to_file(html: str, path: str | os.PathLike) -> None` — render to a file
 - `AssetBundle`: `add_css`, `add_css_file`, `add_font_file`, `add_image`, `add_image_file`
-- `PageSize`: `A4`, `LETTER`, `A3`, `custom(w_mm, h_mm)`, `.landscape()`
+- `PageSize`: `A3`, `A4`, `A5`, `B4`, `B5`, `JIS_B4`, `JIS_B5`, `LETTER`, `LEGAL`, `LEDGER`, `custom(w_mm, h_mm)`, `.landscape()`
 - `Margin`: `Margin(top, right, bottom, left)`, `Margin.uniform(pt)`, `Margin.symmetric(v, h)`, `Margin.uniform_mm(mm)`
 - Exceptions: `FileNotFoundError`, `ValueError`, `pyfulgur.RenderError`
 
